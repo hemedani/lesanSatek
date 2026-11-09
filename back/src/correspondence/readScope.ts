@@ -74,6 +74,58 @@ const userUnitIds = (user: ScopeUser | undefined): string[] =>
       .filter((id): id is string => id !== null),
   );
 
+/**
+ * Resolves the unit set used for confidentiality participant matching.
+ *
+ * When the active role is unit-scoped, only the scoped unit and the embedded
+ * descendants found in the document's unit chain are considered. This prevents
+ * a multi-unit user from reading another unit's confidential letter through a
+ * role that is scoped to a different unit. Organization-scoped and unscoped
+ * roles fall back to the user's full unit membership.
+ */
+const scopedParticipantUnitIds = (
+  activeRole: ActiveRole,
+  user: ScopeUser | undefined,
+  doc: CorrespondenceScopeDoc,
+): string[] => {
+  if (activeRole.scopeType !== "unit") return userUnitIds(user);
+
+  const scopeId = normalizeId(activeRole.scopeId);
+  if (scopeId === null) return [];
+
+  const unitIds = new Set<string>([scopeId]);
+
+  for (const unit of [doc.ownerUnit, doc.senderUnit]) {
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let current = unit ?? null;
+    let reachesScope = false;
+
+    while (current) {
+      const currentId = normalizeId(current._id);
+
+      if (currentId !== null) {
+        if (seen.has(currentId)) break;
+        seen.add(currentId);
+        chain.push(currentId);
+
+        if (currentId === scopeId) {
+          reachesScope = true;
+          break;
+        }
+      }
+
+      current = current.parentUnit ?? null;
+    }
+
+    if (reachesScope) {
+      for (const id of chain) unitIds.add(id);
+    }
+  }
+
+  return [...unitIds];
+};
+
 const matchesOrganization = (
   activeRole: ActiveRole,
   doc: CorrespondenceScopeDoc,
@@ -211,6 +263,7 @@ export const correspondenceReadMatch = async (
       }
 
       if (userIdString !== null) {
+        clauses.push({ "sender.userId": { $in: [userIdString] } });
         clauses.push({ "recipients.userId": { $in: [userIdString] } });
       }
 
@@ -229,6 +282,14 @@ export const correspondenceReadMatch = async (
   }
 };
 
+/**
+ * Evaluates only the confidentiality layer for a correspondence document.
+ *
+ * IMPORTANT: This is NOT a standalone read guard. It intentionally returns
+ * `true` for `Public`/`Internal` documents without checking scope. Callers MUST
+ * compose it with `correspondenceReadMatch` (or equivalent read-scope
+ * enforcement) so that organization/unit scope is applied separately.
+ */
 export const correspondenceConfidentialityMatch = async (
   activeRole: ActiveRole,
   user: ScopeUser | undefined,
@@ -253,7 +314,13 @@ export const correspondenceConfidentialityMatch = async (
   }
 
   if (confidentiality === "Confidential") {
-    if (isCorrespondenceParticipant(doc, userId, userUnitIds(user))) {
+    if (
+      isCorrespondenceParticipant(
+        doc,
+        userId,
+        scopedParticipantUnitIds(activeRole, user, doc),
+      )
+    ) {
       return true;
     }
 

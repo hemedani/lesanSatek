@@ -32,6 +32,13 @@ const userUnitIds = (user: CorrespondenceUser | undefined): string[] =>
     .map((unit) => normalizeId(unit?._id))
     .filter((id): id is string => id !== null);
 
+const userOrganizationIds = (
+  user: CorrespondenceUser | undefined,
+): string[] =>
+  (user?.units ?? [])
+    .map((unit) => normalizeId(unit?.organization?._id))
+    .filter((id): id is string => id !== null);
+
 const embeddedUnitMatchesScope = (
   unit: CorrespondenceScopeDoc["ownerUnit"],
   scopeId: string,
@@ -62,6 +69,48 @@ const isUnitMember = (
   if (normalizedUnitId === null) return false;
 
   return userUnitIds(user).includes(normalizedUnitId);
+};
+
+const unitIsWithinUserUnits = (
+  user: CorrespondenceUser | undefined,
+  unit: CorrespondenceScopeDoc["ownerUnit"],
+): boolean => {
+  const memberUnitIds = new Set(userUnitIds(user));
+  if (memberUnitIds.size === 0) return false;
+
+  const seen = new Set<string>();
+  let current = unit ?? null;
+
+  while (current) {
+    const currentId = normalizeId(current._id);
+
+    if (currentId !== null) {
+      if (memberUnitIds.has(currentId)) return true;
+      if (seen.has(currentId)) return false;
+      seen.add(currentId);
+    }
+
+    current = current.parentUnit ?? null;
+  }
+
+  return false;
+};
+
+const isDocumentInUserScope = (
+  user: CorrespondenceUser | undefined,
+  doc: CorrespondenceScopeDoc,
+): boolean => {
+  const organizationId = normalizeId(doc.organization?._id);
+
+  if (
+    organizationId !== null &&
+    userOrganizationIds(user).includes(organizationId)
+  ) {
+    return true;
+  }
+
+  return unitIsWithinUserUnits(user, doc.ownerUnit) ||
+    unitIsWithinUserUnits(user, doc.senderUnit);
 };
 
 const matchesOrganization = (
@@ -99,13 +148,24 @@ const isAuthor = (
 const userHasManageFeature = (
   activeRole: ActiveRole,
   user: CorrespondenceUser | undefined,
-): boolean =>
-  hasFeature(
+): boolean => {
+  if (!user) return false;
+
+  return hasFeature(
     user as unknown as Parameters<typeof hasFeature>[0],
     "canManageCorrespondence",
     activeRole,
   );
+};
 
+/**
+ * Asserts the confidentiality layer for a correspondence document.
+ *
+ * IMPORTANT: This is NOT a standalone read guard. `Public`/`Internal` documents
+ * pass here without a scope check by design. Callers MUST also enforce read
+ * scope via `correspondenceReadMatch` (or an equivalent) before treating the
+ * document as readable.
+ */
 export const assertCorrespondenceConfidentiality = async (
   activeRole: ActiveRole,
   user: CorrespondenceUser | undefined,
@@ -161,6 +221,36 @@ export const assertCanWriteCorrespondence = (
   throwError(FORBIDDEN);
 };
 
+export const assertCanEditCorrespondence = (
+  activeRole: ActiveRole,
+  user: CorrespondenceUser | undefined,
+  doc: CorrespondenceScopeDoc | null | undefined,
+): void => {
+  if (isScopeBypass(activeRole, user)) return;
+  if (!doc) throwError(FORBIDDEN);
+  const target = doc as CorrespondenceScopeDoc;
+
+  switch (activeRole.name) {
+    case "OrgHead":
+      if (matchesOrganization(activeRole, target)) return;
+      break;
+    case "UnitHead":
+      if (
+        activeRole.scopeType === "unit" && matchesUnitScope(activeRole, target)
+      ) {
+        return;
+      }
+      break;
+    case "Employee":
+      if (isAuthor(user, target)) return;
+      break;
+    default:
+      break;
+  }
+
+  throwError(FORBIDDEN);
+};
+
 export const assertCanManageCorrespondence = (
   activeRole: ActiveRole,
   user: CorrespondenceUser | undefined,
@@ -182,7 +272,12 @@ export const assertCanManageCorrespondence = (
       }
       break;
     case "Employee":
-      if (userHasManageFeature(activeRole, user)) return;
+      if (
+        userHasManageFeature(activeRole, user) &&
+        isDocumentInUserScope(user, target)
+      ) {
+        return;
+      }
       break;
     default:
       break;

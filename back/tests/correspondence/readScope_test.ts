@@ -2,6 +2,7 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { ObjectId } from "lesan";
 import type { ActiveRole } from "../../utils/authzPolicy.ts";
 import {
+  assertCanEditCorrespondence,
   assertCanManageCorrespondence,
   assertCanWriteCorrespondence,
   assertCorrespondenceConfidentiality,
@@ -153,6 +154,7 @@ Deno.test("correspondenceReadMatch scopes Employee and Ordinary to self and unit
     $or: [
       { "createdBy._id": { $in: [new ObjectId(USER_SELF)] } },
       { "assignedTo._id": { $in: [new ObjectId(USER_SELF)] } },
+      { "sender.userId": { $in: [USER_SELF] } },
       { "recipients.userId": { $in: [USER_SELF] } },
       { "recipients.unitId": { $in: [UNIT_OWN, UNIT_CHILD] } },
       { "readByUsers._id": { $in: [new ObjectId(USER_SELF)] } },
@@ -185,6 +187,20 @@ Deno.test("correspondenceReadMatch fails closed for self roles without ids", asy
       { _id: { $in: [] } },
     );
   }
+});
+
+Deno.test("correspondenceReadMatch fails closed for StoreHead", async () => {
+  assertEquals(
+    await correspondenceReadMatch(
+      role({ name: "StoreHead", scopeType: "store", scopeId: UNIT_OWN }),
+      user(),
+    ),
+    { _id: { $in: [] } },
+  );
+  assertEquals(
+    await correspondenceReadMatch(role({ name: "StoreHead" }), user()),
+    { _id: { $in: [] } },
+  );
 });
 
 Deno.test("correspondenceConfidentialityMatch allows Public and Internal within scope", async () => {
@@ -280,6 +296,46 @@ Deno.test("correspondenceConfidentialityMatch allows Confidential participants a
       role({ name: "Employee" }),
       user({ _id: USER_OTHER, units: [{ _id: UNIT_FOREIGN }] }),
       doc,
+    ),
+    false,
+  );
+});
+
+Deno.test("correspondenceConfidentialityMatch restricts unit-scoped roles to their unit", async () => {
+  const unitHead = role({
+    name: "UnitHead",
+    scopeType: "unit",
+    scopeId: UNIT_OWN,
+  });
+  const multiOrgUser = user({
+    _id: USER_OTHER,
+    units: [
+      { _id: UNIT_OWN, organization: { _id: ORG_OWN } },
+      { _id: UNIT_FOREIGN, organization: { _id: ORG_FOREIGN } },
+    ],
+  });
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      unitHead,
+      multiOrgUser,
+      correspondenceDoc({ confidentiality: "Confidential" }),
+    ),
+    true,
+  );
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      unitHead,
+      multiOrgUser,
+      correspondenceDoc({
+        confidentiality: "Confidential",
+        organization: { _id: ORG_FOREIGN },
+        ownerUnit: { _id: UNIT_FOREIGN },
+        senderUnit: { _id: UNIT_FOREIGN },
+        sender: { userId: USER_SENDER, unitId: UNIT_FOREIGN },
+        recipients: [{ userId: USER_RECIPIENT, unitId: UNIT_FOREIGN }],
+      }),
     ),
     false,
   );
@@ -388,6 +444,36 @@ Deno.test("assertCorrespondenceConfidentiality throws when denied", async () => 
       role({ name: "Employee" }),
       user({ _id: USER_OTHER }),
       correspondenceDoc({ confidentiality: "Secret" }),
+    );
+    throw new Error("Expected rejection");
+  } catch (error) {
+    assertEquals((error as Error).message, "You cant do this");
+  }
+});
+
+Deno.test("correspondenceConfidentialityMatch fails closed for missing docs", async () => {
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      role({ name: "Manager" }),
+      user(),
+      null,
+    ),
+    false,
+  );
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      role({ name: "Manager" }),
+      user(),
+      undefined,
+    ),
+    false,
+  );
+
+  try {
+    await assertCorrespondenceConfidentiality(
+      role({ name: "Manager" }),
+      user(),
+      undefined,
     );
     throw new Error("Expected rejection");
   } catch (error) {
@@ -507,7 +593,7 @@ Deno.test("assertCanWriteCorrespondence allows authors and unit members, rejects
   );
 });
 
-Deno.test("assertCanManageCorrespondence enforces roles and the manage feature", () => {
+Deno.test("assertCanManageCorrespondence enforces roles, feature, and document scope", () => {
   for (const name of ["Manager", "Admin"] as const) {
     assertCanManageCorrespondence(
       role({ name }),
@@ -557,9 +643,38 @@ Deno.test("assertCanManageCorrespondence enforces roles and the manage feature",
 
   assertCanManageCorrespondence(
     role({ name: "Employee" }),
-    userWithFeature("canManageCorrespondence", { _id: USER_OTHER }),
+    userWithFeature("canManageCorrespondence", {
+      _id: USER_OTHER,
+      units: [{ _id: UNIT_OWN, organization: { _id: ORG_OWN } }],
+    }),
     correspondenceDoc(),
   );
+
+  assertThrows(
+    () =>
+      assertCanManageCorrespondence(
+        role({ name: "Employee" }),
+        userWithFeature("canManageCorrespondence", {
+          _id: USER_OTHER,
+          units: [{ _id: UNIT_FOREIGN, organization: { _id: ORG_FOREIGN } }],
+        }),
+        correspondenceDoc(),
+      ),
+    Error,
+    "You cant do this",
+  );
+
+  assertThrows(
+    () =>
+      assertCanManageCorrespondence(
+        role({ name: "Employee" }),
+        userWithFeature("canManageCorrespondence", { _id: USER_OTHER }),
+        correspondenceDoc(),
+      ),
+    Error,
+    "You cant do this",
+  );
+
   assertThrows(
     () =>
       assertCanManageCorrespondence(
@@ -576,6 +691,78 @@ Deno.test("assertCanManageCorrespondence enforces roles and the manage feature",
       assertCanManageCorrespondence(
         role({ name: "Ordinary" }),
         userWithFeature("canManageCorrespondence", { _id: USER_OTHER }),
+        correspondenceDoc(),
+      ),
+    Error,
+    "You cant do this",
+  );
+});
+
+Deno.test("assertCanEditCorrespondence requires authorship for Employee", () => {
+  for (const name of ["Manager", "Admin"] as const) {
+    assertCanEditCorrespondence(
+      role({ name }),
+      user({ _id: USER_OTHER }),
+      correspondenceDoc({ organization: { _id: ORG_FOREIGN } }),
+    );
+  }
+
+  assertCanEditCorrespondence(
+    role({ name: "OrgHead", scopeType: "organization", scopeId: ORG_OWN }),
+    user({ _id: USER_OTHER }),
+    correspondenceDoc(),
+  );
+  assertThrows(
+    () =>
+      assertCanEditCorrespondence(
+        role({ name: "OrgHead", scopeType: "organization", scopeId: ORG_OWN }),
+        user({ _id: USER_OTHER }),
+        correspondenceDoc({ organization: { _id: ORG_FOREIGN } }),
+      ),
+    Error,
+    "You cant do this",
+  );
+
+  assertCanEditCorrespondence(
+    role({ name: "UnitHead", scopeType: "unit", scopeId: UNIT_OWN }),
+    user({ _id: USER_OTHER }),
+    correspondenceDoc(),
+  );
+  assertThrows(
+    () =>
+      assertCanEditCorrespondence(
+        role({ name: "UnitHead", scopeType: "unit", scopeId: UNIT_OWN }),
+        user({ _id: USER_OTHER }),
+        correspondenceDoc({
+          ownerUnit: { _id: UNIT_FOREIGN },
+          senderUnit: { _id: UNIT_FOREIGN },
+        }),
+      ),
+    Error,
+    "You cant do this",
+  );
+
+  assertCanEditCorrespondence(
+    role({ name: "Employee" }),
+    user({ _id: USER_AUTHOR }),
+    correspondenceDoc(),
+  );
+  assertThrows(
+    () =>
+      assertCanEditCorrespondence(
+        role({ name: "Employee" }),
+        user({ _id: USER_OTHER, units: [{ _id: UNIT_OWN }] }),
+        correspondenceDoc(),
+      ),
+    Error,
+    "You cant do this",
+  );
+
+  assertThrows(
+    () =>
+      assertCanEditCorrespondence(
+        role({ name: "Ordinary" }),
+        user({ _id: USER_AUTHOR }),
         correspondenceDoc(),
       ),
     Error,
