@@ -190,3 +190,48 @@ export const journalEntryLine_excludes: string[] = [
   "createdAt",
   "updatedAt",
 ];
+
+export const correspondence_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceRouting_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceSignature_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceTemplate_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceCategory_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceRule_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceLink_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceNotification_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];
+
+export const correspondenceSequence_excludes: string[] = [
+  "createdAt",
+  "updatedAt",
+];

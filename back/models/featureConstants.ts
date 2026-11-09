@@ -36,6 +36,16 @@ export const feature_array = [
   "canManageAccounting",
   "canCloseAccountingPeriod",
   "canPostManualJournalEntry",
+  "canManageCorrespondence",
+  "canReadCorrespondence",
+  "canReferCorrespondence",
+  "canApproveCorrespondence",
+  "canArchiveCorrespondence",
+  "canDispatchCorrespondence",
+  "canManageCorrespondenceTemplates",
+  "canManageCorrespondenceRules",
+  "canViewCorrespondenceReports",
+  "canUseCorrespondenceAI",
 ] as const;
 
 export const feature_enums = enums(feature_array);
