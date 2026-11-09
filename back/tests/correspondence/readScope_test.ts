@@ -315,11 +315,16 @@ Deno.test("correspondenceConfidentialityMatch restricts unit-scoped roles to the
     ],
   });
 
+  const options = {
+    loadDescendantUnitIds: () => Promise.resolve([UNIT_CHILD]),
+  };
+
   assertEquals(
     await correspondenceConfidentialityMatch(
       unitHead,
       multiOrgUser,
       correspondenceDoc({ confidentiality: "Confidential" }),
+      options,
     ),
     true,
   );
@@ -336,8 +341,88 @@ Deno.test("correspondenceConfidentialityMatch restricts unit-scoped roles to the
         sender: { userId: USER_SENDER, unitId: UNIT_FOREIGN },
         recipients: [{ userId: USER_RECIPIENT, unitId: UNIT_FOREIGN }],
       }),
+      options,
     ),
     false,
+  );
+});
+
+Deno.test("correspondenceConfidentialityMatch allows descendant recipient units", async () => {
+  const unitHead = role({
+    name: "UnitHead",
+    scopeType: "unit",
+    scopeId: UNIT_OWN,
+  });
+  const options = {
+    loadDescendantUnitIds: () => Promise.resolve([UNIT_CHILD]),
+  };
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      unitHead,
+      user({ _id: USER_OTHER }),
+      correspondenceDoc({
+        confidentiality: "Confidential",
+        ownerUnit: { _id: UNIT_FOREIGN },
+        senderUnit: { _id: UNIT_FOREIGN },
+        sender: { userId: USER_SENDER, unitId: UNIT_FOREIGN },
+        recipients: [{ userId: USER_RECIPIENT, unitId: UNIT_CHILD }],
+      }),
+      options,
+    ),
+    true,
+  );
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      unitHead,
+      user({ _id: USER_OTHER }),
+      correspondenceDoc({
+        confidentiality: "Confidential",
+        ownerUnit: { _id: UNIT_FOREIGN },
+        senderUnit: { _id: UNIT_FOREIGN },
+        sender: { userId: USER_SENDER, unitId: UNIT_FOREIGN },
+        recipients: [{ userId: USER_RECIPIENT, unitId: UNIT_CHILD }],
+      }),
+      { loadDescendantUnitIds: () => Promise.resolve([]) },
+    ),
+    false,
+  );
+});
+
+Deno.test("correspondenceConfidentialityMatch scopes OrgHead participants by organization", async () => {
+  const orgHead = role({
+    name: "OrgHead",
+    scopeType: "organization",
+    scopeId: ORG_FOREIGN,
+  });
+  const memberOfDocumentOrg = user({
+    _id: USER_OTHER,
+    units: [{ _id: UNIT_OWN, organization: { _id: ORG_OWN } }],
+  });
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      orgHead,
+      memberOfDocumentOrg,
+      correspondenceDoc({ confidentiality: "Confidential" }),
+    ),
+    false,
+  );
+
+  const ownOrgHead = role({
+    name: "OrgHead",
+    scopeType: "organization",
+    scopeId: ORG_OWN,
+  });
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      ownOrgHead,
+      memberOfDocumentOrg,
+      correspondenceDoc({ confidentiality: "Confidential" }),
+    ),
+    true,
   );
 });
 
