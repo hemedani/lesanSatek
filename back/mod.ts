@@ -7,7 +7,17 @@ import {
   budgetLines,
   cities,
   consumptions,
+  correspondenceCategories,
+  correspondenceLinks,
+  correspondenceNotifications,
+  correspondenceRoutings,
+  correspondenceRules,
+  correspondences,
+  correspondenceSequences,
+  correspondenceSignatures,
+  correspondenceTemplates,
   costCenters,
+  createCorrespondenceIndexes,
   createInventoryIndex,
   createUserTextIndex,
   files,
@@ -85,6 +95,15 @@ export const accountingPeriod = accountingPeriods();
 export const costCenter = costCenters();
 export const journalEntry = journalEntries();
 export const journalEntryLine = journalEntryLines();
+export const correspondence = correspondences();
+export const correspondenceRouting = correspondenceRoutings();
+export const correspondenceSignature = correspondenceSignatures();
+export const correspondenceTemplate = correspondenceTemplates();
+export const correspondenceCategory = correspondenceCategories();
+export const correspondenceRule = correspondenceRules();
+export const correspondenceLink = correspondenceLinks();
+export const correspondenceNotification = correspondenceNotifications();
+export const correspondenceSequence = correspondenceSequences();
 
 export const { setAct, setService, getAtcsWithServices } = coreApp.acts;
 
@@ -94,6 +113,7 @@ functionsSetup();
 
 createInventoryIndex();
 createUserTextIndex();
+createCorrespondenceIndexes();
 
 coreApp.runServer({
   port: Number(APP_PORT),
