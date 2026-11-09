@@ -74,13 +74,41 @@ const userUnitIds = (user: ScopeUser | undefined): string[] =>
       .filter((id): id is string => id !== null),
   );
 
+const unitChainWithinScope = (
+  unit: CorrespondenceScopeDoc["ownerUnit"],
+  scopeId: string,
+): string[] | null => {
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  let current = unit ?? null;
+
+  while (current) {
+    const currentId = normalizeId(current._id);
+
+    if (currentId !== null) {
+      if (seen.has(currentId)) break;
+      seen.add(currentId);
+      chain.push(currentId);
+
+      if (currentId === scopeId) return chain;
+    }
+
+    current = current.parentUnit ?? null;
+  }
+
+  return null;
+};
+
 /**
  * Resolves the unit set used for confidentiality participant matching.
  *
  * Participant matching is derived from the active role's scope, never from the
  * user's full membership when the role is scoped:
- * - unit-scoped roles use `unitReadScope`, so the scoped unit plus its
- *   descendants (via an injected loader or the DB loader) are included.
+ * - any unit-scoped role uses `[scopeId, ...descendants]`; when a descendant
+ *   loader is injected it is authoritative. UnitHead without a loader uses
+ *   `unitReadScope` (DB loader). Other unit-scoped roles without a loader fall
+ *   back to `[scopeId]` plus the document's embedded unit chain only, so they
+ *   never inherit the user's other units.
  * - organization-scoped roles use only the user's units inside that
  *   organization; units from other organizations are never included.
  * - unscoped roles use the user's full unit membership.
@@ -88,14 +116,46 @@ const userUnitIds = (user: ScopeUser | undefined): string[] =>
 const scopedParticipantUnitIds = async (
   activeRole: ActiveRole,
   user: ScopeUser | undefined,
+  doc: CorrespondenceScopeDoc,
   options: ScopeLoaderOptions,
 ): Promise<string[]> => {
   if (activeRole.scopeType === "unit") {
-    const scope = await unitReadScope(activeRole, user, options);
+    const scopeId = normalizeId(activeRole.scopeId);
+    if (scopeId === null) return [];
 
-    if (scope === "all") return [];
+    if (options.loadDescendantUnitIds) {
+      try {
+        const descendants = await options.loadDescendantUnitIds(scopeId);
 
-    return "unitIds" in scope ? dedupe(scope.unitIds) : [];
+        return dedupe([
+          scopeId,
+          ...descendants
+            .map((unitId) => normalizeId(unitId))
+            .filter((id): id is string => id !== null),
+        ]);
+      } catch {
+        return [scopeId];
+      }
+    }
+
+    if (activeRole.name === "UnitHead") {
+      const scope = await unitReadScope(activeRole, user, options);
+
+      if (scope === "all") return [];
+
+      return "unitIds" in scope ? dedupe(scope.unitIds) : [];
+    }
+
+    const unitIds = new Set<string>([scopeId]);
+
+    for (const unit of [doc.ownerUnit, doc.senderUnit]) {
+      const chain = unitChainWithinScope(unit, scopeId);
+      if (chain) {
+        for (const id of chain) unitIds.add(id);
+      }
+    }
+
+    return [...unitIds];
   }
 
   if (activeRole.scopeType === "organization") {
@@ -307,7 +367,7 @@ export const correspondenceConfidentialityMatch = async (
       isCorrespondenceParticipant(
         doc,
         userId,
-        await scopedParticipantUnitIds(activeRole, user, options),
+        await scopedParticipantUnitIds(activeRole, user, doc, options),
       )
     ) {
       return true;

@@ -347,6 +347,46 @@ Deno.test("correspondenceConfidentialityMatch restricts unit-scoped roles to the
   );
 });
 
+Deno.test("correspondenceConfidentialityMatch scopes non-head unit roles", async () => {
+  const employee = role({
+    name: "Employee",
+    scopeType: "unit",
+    scopeId: UNIT_OWN,
+  });
+  const multiUnitUser = user({
+    _id: USER_OTHER,
+    units: [
+      { _id: UNIT_OWN, organization: { _id: ORG_OWN } },
+      { _id: UNIT_FOREIGN, organization: { _id: ORG_FOREIGN } },
+    ],
+  });
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      employee,
+      multiUnitUser,
+      correspondenceDoc({ confidentiality: "Confidential" }),
+    ),
+    true,
+  );
+
+  assertEquals(
+    await correspondenceConfidentialityMatch(
+      employee,
+      multiUnitUser,
+      correspondenceDoc({
+        confidentiality: "Confidential",
+        organization: { _id: ORG_FOREIGN },
+        ownerUnit: { _id: UNIT_FOREIGN },
+        senderUnit: { _id: UNIT_FOREIGN },
+        sender: { userId: USER_SENDER, unitId: UNIT_FOREIGN },
+        recipients: [{ userId: USER_RECIPIENT, unitId: UNIT_FOREIGN }],
+      }),
+    ),
+    false,
+  );
+});
+
 Deno.test("correspondenceConfidentialityMatch allows descendant recipient units", async () => {
   const unitHead = role({
     name: "UnitHead",
