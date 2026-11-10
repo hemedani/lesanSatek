@@ -34,6 +34,7 @@ import { accountingPeriodSetup } from "./accountingPeriod/mod.ts";
 import { costCenterSetup } from "./costCenter/mod.ts";
 import { journalEntrySetup } from "./journalEntry/mod.ts";
 import { journalEntryLineSetup } from "./journalEntryLine/mod.ts";
+import { correspondenceSetup } from "./correspondence/mod.ts";
 
 export const functionsSetup = () => {
 	userSetup();
@@ -71,4 +72,5 @@ export const functionsSetup = () => {
 	costCenterSetup();
 	journalEntrySetup();
 	journalEntryLineSetup();
+	correspondenceSetup();
 };

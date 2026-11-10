@@ -455,14 +455,23 @@ export const createCorrespondenceIndexes = async () => {
   await createIndexSafe(correspondenceCollection, { "senderUnit._id": 1 });
   await createIndexSafe(correspondenceCollection, { threadKey: 1 });
   await createIndexSafe(correspondenceCollection, { referenceNumber: 1 });
-  await createIndexSafe(correspondenceCollection, {
-    number: "text",
-    referenceNumber: "text",
-    subject: "text",
-    summary: "text",
-    content: "text",
-    keywords: "text",
-  });
+  await createIndexSafe(
+    correspondenceCollection,
+    {
+      number: "text",
+      referenceNumber: "text",
+      subject: "text",
+      summary: "text",
+      content: "text",
+      keywords: "text",
+    },
+    {
+      // The model stores a human-facing `language` field (default "fa"), so the
+      // text index must not treat it as MongoDB's language override.
+      language_override: "searchLanguage",
+      default_language: "none",
+    },
+  );
   await createIndexSafe(
     correspondenceCollection,
     { "organization._id": 1, number: 1 },

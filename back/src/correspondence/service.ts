@@ -1,11 +1,15 @@
+import { ObjectId } from "lesan";
 import { type ActiveRole, isScopeBypass } from "../../utils/authzPolicy.ts";
 import { hasFeature } from "../../utils/checkFeature.ts";
 import type { ScopeUser } from "../../utils/readScope.ts";
 import { throwError } from "../../utils/throwError.ts";
+import { assertCorrespondenceTransition } from "../../utils/correspondenceState.ts";
+import { evaluateCorrespondenceRules } from "../../utils/correspondenceRules.ts";
 import {
   correspondenceConfidentialityMatch,
   type CorrespondenceConfidentialityOptions,
   type CorrespondenceScopeDoc,
+  correspondenceReadMatch,
   isCorrespondenceParticipant,
 } from "./readScope.ts";
 
@@ -16,7 +20,902 @@ export {
 };
 
 export type CorrespondenceUser = ScopeUser & {
+  first_name?: string;
+  last_name?: string;
   features?: { feature: string }[];
+  organizations?: { _id?: unknown }[];
+};
+
+export type CorrespondenceActor = {
+  activeRole: ActiveRole;
+  user: CorrespondenceUser;
+};
+
+export type CorrespondenceDirection = "incoming" | "outgoing" | "internal";
+
+export type CorrespondenceHistoryEntry = {
+  action: string;
+  performed: {
+    by: string;
+    name: string;
+    at: Date;
+    role: {
+      id: string;
+      name: string;
+      scopeType?: string;
+      scopeId?: string;
+    };
+  };
+  unit?: { _id: string; name: string };
+  details?: Record<string, unknown>;
+};
+
+export type CorrespondenceRelationInput = {
+  organizationId: string;
+  direction: CorrespondenceDirection;
+  type?: string;
+  priority?: string;
+  confidentiality?: string;
+  subject: string;
+  summary?: string;
+  content?: string;
+  language?: string;
+  keywords?: string[];
+  sender?: Record<string, unknown>;
+  recipients?: Record<string, unknown>[];
+  senderUnitId?: string;
+  ownerUnitId?: string;
+  assignedToId?: string;
+  categoryId?: string;
+  templateId?: string;
+  replyToId?: string;
+  attachmentIds?: string[];
+  tagIds?: string[];
+  referenceNumber?: string;
+  dueDate?: Date | string;
+  registerNow?: boolean;
+  number?: string;
+  registeredAt?: Date | string;
+  get?: Record<string, unknown>;
+};
+
+export type CorrespondenceFilter = {
+  page?: number;
+  limit?: number;
+  skip?: number;
+  search?: string;
+  status?: string | string[];
+  direction?: string;
+  type?: string;
+  priority?: string;
+  confidentiality?: string;
+  categoryId?: string;
+  ownerUnitId?: string;
+  assignedToId?: string;
+  organizationId?: string;
+  fromDate?: Date | string;
+  toDate?: Date | string;
+  sortBy?: string;
+  sortOrder?: "asc" | "desc";
+  get?: Record<string, unknown>;
+};
+
+export type UpdateCorrespondenceInput = {
+  _id: string;
+  get?: Record<string, unknown>;
+  [key: string]: unknown;
+};
+
+export type UpdateCorrespondenceRelationsInput = {
+  _id: string;
+  get?: Record<string, unknown>;
+  attachmentIds?: string[];
+  tagIds?: string[];
+  categoryId?: string | null;
+  templateId?: string | null;
+};
+
+export type RemoveCorrespondenceInput = {
+  _id: string;
+  hardCascade?: boolean;
+};
+
+type DbModel = {
+  findOne: (args: {
+    filters: Record<string, unknown>;
+    projection?: Record<string, unknown>;
+  }) => Promise<Record<string, unknown> | null>;
+  aggregation: (args: {
+    pipeline: Record<string, unknown>[];
+    projection?: Record<string, unknown>;
+  }) => { toArray: () => Promise<Record<string, unknown>[]> };
+  insertOne: (
+    args: Record<string, unknown>,
+  ) => Promise<Record<string, unknown> | null>;
+  findOneAndUpdate: (
+    args: Record<string, unknown>,
+  ) => Promise<Record<string, unknown> | null>;
+  addRelation: (args: Record<string, unknown>) => Promise<unknown>;
+  deleteOne: (args: Record<string, unknown>) => Promise<unknown>;
+};
+
+type DbModels = {
+  correspondence: DbModel;
+  organization: DbModel;
+  unit: DbModel;
+};
+
+const loadModels = async (): Promise<DbModels> =>
+  await import("../../mod.ts") as unknown as DbModels;
+
+const MUTABLE_CORRESPONDENCE_FIELDS = new Set([
+  "type",
+  "priority",
+  "confidentiality",
+  "subject",
+  "summary",
+  "content",
+  "language",
+  "keywords",
+  "sender",
+  "recipients",
+  "referenceNumber",
+  "dueDate",
+  "threadKey",
+]);
+
+const dedupe = (ids: string[]): string[] => [...new Set(ids)];
+
+const toObjectId = (value: unknown): ObjectId | null => {
+  const normalized = normalizeId(value);
+  if (normalized === null) return null;
+
+  try {
+    return new ObjectId(normalized);
+  } catch {
+    return null;
+  }
+};
+
+const toDate = (value: unknown): Date | undefined => {
+  if (value === null || value === undefined || value === "") return undefined;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? undefined : date;
+};
+
+const stripUndefined = (
+  value: Record<string, unknown>,
+): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(value).filter(([, entry]) => entry !== undefined),
+  );
+
+const isDuplicateKeyError = (error: unknown): boolean => {
+  const code = (error as { code?: number } | null)?.code;
+  if (code === 11000 || code === 11001) return true;
+
+  const message = (error as { message?: string } | null)?.message ?? "";
+  return message.includes("E11000") ||
+    message.toLowerCase().includes("duplicate key");
+};
+
+const buildCorrespondenceHistoryEntry = (
+  actor: CorrespondenceActor,
+  action: string,
+  options: {
+    unit?: { _id?: unknown; name?: unknown } | null;
+    details?: Record<string, unknown>;
+  } = {},
+): CorrespondenceHistoryEntry => {
+  const { activeRole, user } = actor;
+  const name = [user.first_name, user.last_name]
+    .filter((part): part is string => Boolean(part))
+    .join(" ")
+    .trim();
+
+  const entry: CorrespondenceHistoryEntry = {
+    action,
+    performed: {
+      by: normalizeId(user._id) ?? "",
+      name,
+      at: new Date(),
+      role: {
+        id: activeRole.roleId,
+        name: activeRole.name,
+        ...(activeRole.scopeType
+          ? { scopeType: String(activeRole.scopeType) }
+          : {}),
+        ...(activeRole.scopeId ? { scopeId: String(activeRole.scopeId) } : {}),
+      },
+    },
+  };
+
+  if (options.unit) {
+    entry.unit = {
+      _id: normalizeId(options.unit._id) ?? "",
+      name: options.unit.name === undefined || options.unit.name === null
+        ? ""
+        : String(options.unit.name),
+    };
+  }
+
+  if (options.details) entry.details = options.details;
+
+  return entry;
+};
+
+export { buildCorrespondenceHistoryEntry };
+
+const loadUnit = async (
+  unitId: string,
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(unitId);
+  if (!objectId) return null;
+
+  const { unit } = await loadModels();
+  return await unit.findOne({ filters: { _id: objectId } });
+};
+
+const assertUnitsBelongToOrganization = async (
+  organizationId: string,
+  unitIds: string[],
+): Promise<void> => {
+  for (const unitId of unitIds) {
+    const unitDoc = await loadUnit(unitId);
+
+    if (
+      !unitDoc ||
+      normalizeId((unitDoc.organization as { _id?: unknown } | null)?._id) !==
+        organizationId
+    ) {
+      throwError(FORBIDDEN);
+    }
+  }
+};
+
+export const assertCanCreateCorrespondence = async (
+  actor: CorrespondenceActor,
+  organizationId: string,
+  senderUnitId?: string | null,
+  ownerUnitId?: string | null,
+): Promise<void> => {
+  const { activeRole, user } = actor;
+  const organizationIdValue = normalizeId(organizationId);
+  const organizationObjectId = toObjectId(organizationId);
+
+  if (!organizationIdValue || !organizationObjectId) {
+    return throwError(FORBIDDEN);
+  }
+
+  const { organization } = await loadModels();
+  const organizationDoc = await organization.findOne({
+    filters: { _id: organizationObjectId },
+    projection: { _id: 1 },
+  });
+
+  if (!organizationDoc) throwError(FORBIDDEN);
+
+  const unitIds = dedupe(
+    [senderUnitId, ownerUnitId]
+      .map((unitId) => normalizeId(unitId))
+      .filter((unitId): unitId is string => unitId !== null),
+  );
+
+  if (isScopeBypass(activeRole, user)) {
+    await assertUnitsBelongToOrganization(organizationIdValue, unitIds);
+    return;
+  }
+
+  switch (activeRole.name) {
+    case "OrgHead": {
+      if (
+        activeRole.scopeType === "organization" &&
+        normalizeId(activeRole.scopeId) === organizationIdValue
+      ) {
+        await assertUnitsBelongToOrganization(organizationIdValue, unitIds);
+        return;
+      }
+      break;
+    }
+    case "UnitHead": {
+      const scopeId = normalizeId(activeRole.scopeId);
+      if (activeRole.scopeType !== "unit" || scopeId === null) break;
+      if (unitIds.length === 0) break;
+
+      let allowed = true;
+      for (const unitId of unitIds) {
+        const unitDoc = await loadUnit(unitId);
+        if (
+          !unitDoc ||
+          normalizeId((unitDoc.organization as { _id?: unknown } | null)?._id) !==
+            organizationIdValue ||
+          !embeddedUnitMatchesScope(unitDoc, scopeId)
+        ) {
+          allowed = false;
+          break;
+        }
+      }
+
+      if (allowed) return;
+      break;
+    }
+    case "Employee": {
+      if (!userHasManageFeature(activeRole, user)) break;
+      if (!userOrganizationIds(user).includes(organizationIdValue)) break;
+
+      let allowed = true;
+      for (const unitId of unitIds) {
+        const unitDoc = await loadUnit(unitId);
+        if (
+          !unitDoc ||
+          normalizeId((unitDoc.organization as { _id?: unknown } | null)?._id) !==
+            organizationIdValue ||
+          !unitIsWithinUserUnits(user, unitDoc)
+        ) {
+          allowed = false;
+          break;
+        }
+      }
+
+      if (allowed) return;
+      break;
+    }
+    default:
+      break;
+  }
+
+  throwError(FORBIDDEN);
+};
+
+const assertManualNumberAvailable = async (
+  organizationId: string,
+  number: string,
+): Promise<void> => {
+  const organizationObjectId = toObjectId(organizationId);
+  if (!organizationObjectId) return throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  const existing = await correspondence.findOne({
+    filters: { "organization._id": organizationObjectId, number },
+    projection: { _id: 1 },
+  });
+
+  if (existing) {
+    throwError("Correspondence number already exists for this organization");
+  }
+};
+
+const buildRelations = (
+  actor: CorrespondenceActor,
+  input: CorrespondenceRelationInput,
+): Record<string, unknown> => {
+  const organizationObjectId = toObjectId(input.organizationId);
+  const createdByObjectId = toObjectId(actor.user._id);
+
+  if (!organizationObjectId || !createdByObjectId) throwError(FORBIDDEN);
+
+  const relations: Record<string, unknown> = {
+    organization: {
+      _ids: organizationObjectId,
+      relatedRelations: { correspondences: true },
+    },
+    createdBy: {
+      _ids: createdByObjectId,
+      relatedRelations: { createdCorrespondences: true },
+    },
+  };
+
+  const singleRelations: [
+    string | undefined,
+    string,
+    string,
+  ][] = [
+    [input.senderUnitId, "senderUnit", "sentCorrespondences"],
+    [input.ownerUnitId, "ownerUnit", "ownedCorrespondences"],
+    [input.assignedToId, "assignedTo", "assignedCorrespondences"],
+    [input.categoryId, "category", "correspondences"],
+    [input.templateId, "template", "correspondences"],
+    [input.replyToId, "replyTo", "replies"],
+  ];
+
+  for (const [id, relation, reverse] of singleRelations) {
+    const objectId = toObjectId(id);
+    if (!objectId) continue;
+
+    relations[relation] = {
+      _ids: objectId,
+      relatedRelations: { [reverse]: true },
+    };
+  }
+
+  if (input.attachmentIds?.length) {
+    relations.attachments = {
+      _ids: input.attachmentIds
+        .map((id) => toObjectId(id))
+        .filter((id): id is ObjectId => id !== null),
+      relatedRelations: {},
+    };
+  }
+
+  if (input.tagIds?.length) {
+    relations.tags = {
+      _ids: input.tagIds
+        .map((id) => toObjectId(id))
+        .filter((id): id is ObjectId => id !== null),
+      relatedRelations: {},
+    };
+  }
+
+  return relations;
+};
+
+export const createCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: CorrespondenceRelationInput,
+): Promise<Record<string, unknown> | null> => {
+  await assertCanCreateCorrespondence(
+    actor,
+    input.organizationId,
+    input.senderUnitId,
+    input.ownerUnitId,
+  );
+
+  const organizationId = normalizeId(input.organizationId);
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  const now = new Date();
+  const status = input.registerNow ? "Registered" : "Draft";
+  if (input.registerNow) {
+    assertCorrespondenceTransition("Draft", "Registered", input.direction);
+  }
+
+  const manualNumber = input.number?.trim();
+  if (manualNumber) {
+    await assertManualNumberAvailable(organizationId, manualNumber);
+  }
+
+  const registeredAt = toDate(input.registeredAt);
+  let number = manualNumber || undefined;
+
+  if (input.registerNow && !number) {
+    const { nextCorrespondenceNumber } = await import(
+      "../../utils/correspondenceNumbering.ts"
+    );
+    const allocated = await nextCorrespondenceNumber({
+      organizationId,
+      direction: input.direction,
+      date: registeredAt ?? now,
+    });
+    number = allocated.number;
+  }
+
+  const senderUnitDoc = input.senderUnitId
+    ? await loadUnit(input.senderUnitId)
+    : null;
+
+  const history: CorrespondenceHistoryEntry[] = [
+    buildCorrespondenceHistoryEntry(actor, "created", {
+      unit: senderUnitDoc
+        ? { _id: senderUnitDoc._id, name: senderUnitDoc.name }
+        : input.senderUnitId
+        ? { _id: input.senderUnitId, name: "" }
+        : null,
+    }),
+  ];
+
+  if (input.registerNow) {
+    history.push(
+      buildCorrespondenceHistoryEntry(actor, "registered", {
+        details: number ? { number } : undefined,
+      }),
+    );
+  }
+
+  const sender = input.sender ?? {
+    kind: "internal",
+    unitId: input.senderUnitId,
+    userId: normalizeId(actor.user._id) ?? undefined,
+  };
+
+  const doc = stripUndefined({
+    direction: input.direction,
+    type: input.type ?? "letter",
+    status,
+    priority: input.priority ?? "Normal",
+    confidentiality: input.confidentiality ?? "Internal",
+    subject: input.subject,
+    summary: input.summary,
+    content: input.content,
+    language: input.language ?? "fa",
+    keywords: input.keywords ?? [],
+    sender,
+    recipients: input.recipients ?? [],
+    number,
+    referenceNumber: input.referenceNumber,
+    registeredAt: input.registerNow ? registeredAt ?? now : registeredAt,
+    dueDate: toDate(input.dueDate),
+    history,
+    lastActionAt: now,
+  });
+
+  const relations = buildRelations(actor, input);
+  const { correspondence } = await loadModels();
+
+  let created: Record<string, unknown> | null;
+  try {
+    created = await correspondence.insertOne({
+      doc,
+      relations,
+      ...(input.get ? { projection: input.get } : {}),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      return throwError(
+        "Correspondence number already exists for this organization",
+      );
+    }
+    throw error;
+  }
+
+  try {
+    evaluateCorrespondenceRules({
+      organizationId,
+      direction: input.direction,
+      type: input.type ?? "letter",
+      priority: input.priority ?? "Normal",
+      confidentiality: input.confidentiality ?? "Internal",
+      subject: input.subject,
+      summary: input.summary,
+      content: input.content,
+      senderUnitId: input.senderUnitId,
+      attachmentCount: input.attachmentIds?.length ?? 0,
+    });
+  } catch {
+    // Rules must never fail document creation.
+  }
+
+  if (!created?._id) return created;
+
+  return await correspondence.findOne({
+    filters: { _id: created._id as ObjectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const loadCorrespondenceForActor = async (
+  actor: CorrespondenceActor,
+  id: string,
+  projection?: Record<string, unknown>,
+): Promise<Record<string, unknown>> => {
+  const { activeRole, user } = actor;
+  const objectId = toObjectId(id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  const doc = await correspondence.findOne({ filters: { _id: objectId } });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const readMatch = await correspondenceReadMatch(activeRole, user);
+
+  if (readMatch !== null) {
+    const readable = await correspondence.findOne({
+      filters: { $and: [{ _id: objectId }, readMatch] },
+      projection: { _id: 1 },
+    });
+
+    if (!readable) throwError(FORBIDDEN);
+  }
+
+  await assertCorrespondenceConfidentiality(
+    activeRole,
+    user,
+    doc as CorrespondenceScopeDoc,
+  );
+
+  if (!projection) return doc;
+
+  const projected = await correspondence.findOne({
+    filters: { _id: objectId },
+    projection,
+  });
+
+  return projected ?? doc;
+};
+
+export const getCorrespondenceById = async (
+  actor: CorrespondenceActor,
+  id: string,
+  projection?: Record<string, unknown>,
+): Promise<Record<string, unknown>> =>
+  await loadCorrespondenceForActor(actor, id, projection);
+
+const buildFilterConditions = (
+  filter: CorrespondenceFilter,
+): Record<string, unknown>[] => {
+  const conditions: Record<string, unknown>[] = [];
+
+  if (filter.search) {
+    conditions.push({
+      $or: [
+        { subject: { $regex: filter.search, $options: "i" } },
+        { summary: { $regex: filter.search, $options: "i" } },
+        { content: { $regex: filter.search, $options: "i" } },
+        { referenceNumber: { $regex: filter.search, $options: "i" } },
+      ],
+    });
+  }
+
+  if (filter.status !== undefined) {
+    conditions.push({
+      status: Array.isArray(filter.status)
+        ? { $in: filter.status }
+        : filter.status,
+    });
+  }
+
+  for (
+    const field of ["direction", "type", "priority", "confidentiality"] as const
+  ) {
+    const value = filter[field];
+    if (value) conditions.push({ [field]: value });
+  }
+
+  const relationFilters: [string | undefined, string][] = [
+    [filter.categoryId, "category._id"],
+    [filter.ownerUnitId, "ownerUnit._id"],
+    [filter.assignedToId, "assignedTo._id"],
+    [filter.organizationId, "organization._id"],
+  ];
+
+  for (const [id, field] of relationFilters) {
+    const objectId = toObjectId(id);
+    if (objectId) conditions.push({ [field]: objectId });
+  }
+
+  const fromDate = toDate(filter.fromDate);
+  const toDateValue = toDate(filter.toDate);
+  if (fromDate || toDateValue) {
+    conditions.push({
+      createdAt: {
+        ...(fromDate ? { $gte: fromDate } : {}),
+        ...(toDateValue ? { $lte: toDateValue } : {}),
+      },
+    });
+  }
+
+  return conditions;
+};
+
+const visibleCorrespondences = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceFilter,
+): Promise<Record<string, unknown>[]> => {
+  const { activeRole, user } = actor;
+  const readMatch = await correspondenceReadMatch(activeRole, user);
+  const conditions = buildFilterConditions(filter);
+
+  if (readMatch !== null) conditions.unshift(readMatch);
+
+  const match = conditions.length === 0
+    ? {}
+    : conditions.length === 1
+    ? conditions[0]
+    : { $and: conditions };
+
+  const sortField = filter.sortBy ?? "createdAt";
+  const sortDirection = filter.sortOrder === "asc" ? 1 : -1;
+  const { correspondence } = await loadModels();
+
+  const rows = await correspondence.aggregation({
+    pipeline: [
+      { $match: match },
+      { $sort: { [sortField]: sortDirection } },
+    ],
+  }).toArray();
+
+  const visible: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    if (
+      await correspondenceConfidentialityMatch(
+        activeRole,
+        user,
+        row as CorrespondenceScopeDoc,
+      )
+    ) {
+      visible.push(row);
+    }
+  }
+
+  return visible;
+};
+
+export const listCorrespondences = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const visible = await visibleCorrespondences(actor, filter);
+  const limit = filter.limit ?? 50;
+  const skip = filter.skip ?? limit * ((filter.page ?? 1) - 1);
+  const page = visible.slice(skip, skip + limit);
+
+  if (!filter.get || page.length === 0) return page;
+
+  const sortField = filter.sortBy ?? "createdAt";
+  const sortDirection = filter.sortOrder === "asc" ? 1 : -1;
+  const ids = page
+    .map((doc) => doc._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+  const { correspondence } = await loadModels();
+
+  return await correspondence.aggregation({
+    pipeline: [
+      { $match: { _id: { $in: ids } } },
+      { $sort: { [sortField]: sortDirection } },
+    ],
+    projection: filter.get,
+  }).toArray();
+};
+
+export const countCorrespondences = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceFilter = {},
+): Promise<number> => (await visibleCorrespondences(actor, filter)).length;
+
+const assertEditableStatus = (status: unknown): void => {
+  if (status !== "Draft" && status !== "Registered") {
+    throwError("Correspondence is not editable in its current state");
+  }
+};
+
+export const updateCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: UpdateCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const { _id, get, ...fields } = input;
+  const doc = await loadCorrespondenceForActor(actor, _id);
+
+  assertCanEditCorrespondence(actor.activeRole, actor.user, doc);
+  assertEditableStatus(doc.status);
+
+  const now = new Date();
+  const updateFields: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined && MUTABLE_CORRESPONDENCE_FIELDS.has(key)) {
+      updateFields[key] = key === "dueDate" ? toDate(value) : value;
+    }
+  }
+
+  const objectId = toObjectId(_id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  return await correspondence.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: { ...updateFields, updatedAt: now, lastActionAt: now },
+      $push: {
+        history: buildCorrespondenceHistoryEntry(actor, "updated"),
+      },
+    },
+    projection: get,
+  });
+};
+
+export const updateCorrespondenceRelations = async (
+  actor: CorrespondenceActor,
+  input: UpdateCorrespondenceRelationsInput,
+): Promise<Record<string, unknown> | null> => {
+  const { _id, get, attachmentIds, tagIds, categoryId, templateId } = input;
+  const doc = await loadCorrespondenceForActor(actor, _id);
+
+  assertCanEditCorrespondence(actor.activeRole, actor.user, doc);
+  assertEditableStatus(doc.status);
+
+  const objectId = toObjectId(_id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+
+  if (attachmentIds !== undefined) {
+    await correspondence.addRelation({
+      filters: { _id: objectId },
+      relations: {
+        attachments: {
+          _ids: attachmentIds
+            .map((id) => toObjectId(id))
+            .filter((id): id is ObjectId => id !== null),
+          relatedRelations: {},
+        },
+      },
+      replace: true,
+    });
+  }
+
+  if (tagIds !== undefined) {
+    await correspondence.addRelation({
+      filters: { _id: objectId },
+      relations: {
+        tags: {
+          _ids: tagIds
+            .map((id) => toObjectId(id))
+            .filter((id): id is ObjectId => id !== null),
+          relatedRelations: {},
+        },
+      },
+      replace: true,
+    });
+  }
+
+  const singleRelations: [
+    string | null | undefined,
+    string,
+    string,
+  ][] = [
+    [categoryId, "category", "correspondences"],
+    [templateId, "template", "correspondences"],
+  ];
+
+  for (const [id, relation, reverse] of singleRelations) {
+    if (id === undefined) continue;
+
+    if (id === null || id === "") {
+      await correspondence.findOneAndUpdate({
+        filter: { _id: objectId },
+        update: { $unset: { [relation]: "" } },
+      });
+      continue;
+    }
+
+    const relationObjectId = toObjectId(id);
+    if (!relationObjectId) continue;
+
+    await correspondence.addRelation({
+      filters: { _id: objectId },
+      relations: {
+        [relation]: {
+          _ids: relationObjectId,
+          relatedRelations: { [reverse]: true },
+        },
+      },
+      replace: true,
+    });
+  }
+
+  const now = new Date();
+  return await correspondence.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: { updatedAt: now, lastActionAt: now },
+      $push: {
+        history: buildCorrespondenceHistoryEntry(actor, "updated"),
+      },
+    },
+    projection: get,
+  });
+};
+
+export const removeCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: RemoveCorrespondenceInput,
+): Promise<unknown> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertCanEditCorrespondence(actor.activeRole, actor.user, doc);
+
+  if (doc.status !== "Draft") {
+    throwError("Only Draft correspondence can be removed");
+  }
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  return await correspondence.deleteOne({
+    filter: { _id: objectId },
+    hardCascade: input.hardCascade || false,
+  });
 };
 
 const FORBIDDEN = "You cant do this";
@@ -35,9 +934,14 @@ const userUnitIds = (user: CorrespondenceUser | undefined): string[] =>
 const userOrganizationIds = (
   user: CorrespondenceUser | undefined,
 ): string[] =>
-  (user?.units ?? [])
-    .map((unit) => normalizeId(unit?.organization?._id))
-    .filter((id): id is string => id !== null);
+  dedupe([
+    ...(user?.organizations ?? [])
+      .map((organization) => normalizeId(organization?._id))
+      .filter((id): id is string => id !== null),
+    ...(user?.units ?? [])
+      .map((unit) => normalizeId(unit?.organization?._id))
+      .filter((id): id is string => id !== null),
+  ]);
 
 const embeddedUnitMatchesScope = (
   unit: CorrespondenceScopeDoc["ownerUnit"],
