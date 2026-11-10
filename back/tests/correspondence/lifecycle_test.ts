@@ -190,6 +190,7 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
   const organizationA = await createOrganization(idOf(managerDoc), "A");
   const organizationC = await createOrganization(idOf(managerDoc), "C");
   const unitA = await createUnit(organizationA, "A");
+  const unitA2 = await createUnit(organizationA, "A2");
   const unitC = await createUnit(organizationC, "C");
 
   const authorDoc = await createUser({
@@ -316,9 +317,13 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
     );
 
     await t.step(
-      "send accepts only approved outgoing correspondence",
+      "send rejects registered outgoing correspondence until Approved",
       async () => {
         const draft = await createDraft({ direction: "outgoing" });
+        const registered = await registerCorrespondence(authorActor, {
+          _id: idOf(draft),
+        });
+        assertEquals(registered?.status, "Registered");
 
         await assertRejects(
           async () =>
@@ -347,19 +352,35 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
       },
     );
 
-    await t.step("send requires the dispatch feature", async () => {
-      const draft = await createDraft({
-        direction: "outgoing",
-        subject: "No dispatch feature",
-      });
-      await setStatus(idOf(draft), "Approved");
+    await t.step(
+      "send requires the dispatch feature for a participant",
+      async () => {
+        const draft = await createCorrespondence(noDispatchActor, {
+          organizationId: organizationA,
+          direction: "outgoing",
+          subject: "No dispatch feature",
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+        }) as Doc;
+        await setStatus(idOf(draft), "Approved");
 
-      await assertRejects(
-        async () =>
-          await sendCorrespondence(noDispatchActor, { _id: idOf(draft) }),
-        Error,
-      );
-    });
+        await assertRejects(
+          async () =>
+            await sendCorrespondence(noDispatchActor, { _id: idOf(draft) }),
+          Error,
+        );
+
+        noDispatchActor.user.features = [
+          ...(noDispatchActor.user.features ?? []),
+          { feature: "canDispatchCorrespondence" },
+        ];
+
+        const sent = await sendCorrespondence(noDispatchActor, {
+          _id: idOf(draft),
+        });
+        assertEquals(sent?.status, "Sent");
+      },
+    );
 
     await t.step("receive accepts only incoming correspondence", async () => {
       const incoming = await createDraft({ direction: "incoming" });
@@ -531,10 +552,20 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
         await registerCorrespondence(authorActor, { _id: idOf(first) });
         const second = await createDraft({ subject: "Bulk archive two" });
         await registerCorrespondence(authorActor, { _id: idOf(second) });
+
+        const foreign = await createCorrespondence(managerActor, {
+          organizationId: organizationC,
+          direction: "incoming",
+          subject: "Foreign bulk archive",
+          senderUnitId: unitC,
+          ownerUnitId: unitC,
+        }) as Doc;
+        await registerCorrespondence(managerActor, { _id: idOf(foreign) });
+
         const unknownId = new ObjectId().toHexString();
 
         const result = await bulkCorrespondenceAction(authorActor, {
-          _ids: [idOf(first), unknownId, idOf(second)],
+          _ids: [idOf(first), idOf(foreign), unknownId, idOf(second)],
           action: "archive",
         });
 
@@ -542,9 +573,63 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
           [...result.succeeded].sort(),
           [idOf(first), idOf(second)].sort(),
         );
-        assertEquals(result.failed.length, 1);
-        assertEquals(result.failed[0]._id, unknownId);
-        assert(typeof result.failed[0].error === "string");
+        assertEquals(result.failed.length, 2);
+        const failedIds = result.failed.map((failure) => failure._id).sort();
+        assertEquals(failedIds, [idOf(foreign), unknownId].sort());
+        assert(
+          result.failed.every((failure) => typeof failure.error === "string"),
+        );
+      },
+    );
+
+    await t.step(
+      "bulk assign validates every target before mutating",
+      async () => {
+        const draft = await createDraft({ subject: "Bulk assign validation" });
+        const foreignUser = await createUser({
+          label: "foreign-assignee",
+          role: employeeRole,
+          unitIds: [unitC],
+          organizationIds: [organizationC],
+        });
+
+        const before = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(draft)) },
+        });
+        assertEquals(idOf(before?.ownerUnit as Doc), unitA);
+
+        const rejected = await bulkCorrespondenceAction(authorActor, {
+          _ids: [idOf(draft)],
+          action: "assign",
+          payload: {
+            ownerUnitId: unitA2,
+            assignedToId: idOf(foreignUser),
+          },
+        });
+
+        assertEquals(rejected.succeeded.length, 0);
+        assertEquals(rejected.failed.length, 1);
+
+        const unchanged = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(draft)) },
+        });
+        assertEquals(idOf(unchanged?.ownerUnit as Doc), unitA);
+
+        const accepted = await bulkCorrespondenceAction(authorActor, {
+          _ids: [idOf(draft)],
+          action: "assign",
+          payload: {
+            ownerUnitId: unitA2,
+            assignedToId: idOf(authorDoc),
+          },
+        });
+        assertEquals(accepted.succeeded, [idOf(draft)]);
+
+        const reassigned = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(draft)) },
+        });
+        assertEquals(idOf(reassigned?.ownerUnit as Doc), unitA2);
+        assertEquals(idOf(reassigned?.assignedTo as Doc), idOf(authorDoc));
       },
     );
   } finally {

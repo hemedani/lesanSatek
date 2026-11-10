@@ -1576,11 +1576,11 @@ export const sendCorrespondence = async (
 ): Promise<Record<string, unknown> | null> => {
   const doc = await loadCorrespondenceForActor(actor, input._id);
 
+  assertFeatureScoped(actor, doc, "canDispatchCorrespondence");
+
   if (correspondenceDirection(doc) !== "outgoing") {
     return throwError("Only outgoing correspondence can be sent");
   }
-
-  assertFeatureScoped(actor, doc, "canDispatchCorrespondence");
 
   const previousStatus = String(doc.status);
   assertCorrespondenceTransition(
@@ -1609,11 +1609,11 @@ export const receiveCorrespondence = async (
 ): Promise<Record<string, unknown> | null> => {
   const doc = await loadCorrespondenceForActor(actor, input._id);
 
+  assertFeatureScoped(actor, doc, "canManageCorrespondence");
+
   if (correspondenceDirection(doc) !== "incoming") {
     return throwError("Only incoming correspondence can be received");
   }
-
-  assertFeatureScoped(actor, doc, "canManageCorrespondence");
 
   const previousStatus = String(doc.status);
   assertCorrespondenceTransition(
@@ -1644,6 +1644,13 @@ export const completeCorrespondence = async (
 
   assertFeatureScoped(actor, doc, "canArchiveCorrespondence");
 
+  const previousStatus = String(doc.status);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Completed",
+    correspondenceDirection(doc),
+  );
+
   const objectId = toObjectId(input._id);
   if (!objectId) return throwError(FORBIDDEN);
 
@@ -1662,13 +1669,6 @@ export const completeCorrespondence = async (
       "Cannot complete correspondence while blocking routings are still open",
     );
   }
-
-  const previousStatus = String(doc.status);
-  assertCorrespondenceTransition(
-    previousStatus as CorrespondenceStatus,
-    "Completed",
-    correspondenceDirection(doc),
-  );
 
   const updated = await commitLifecycleUpdate(
     actor,
@@ -1863,16 +1863,34 @@ const assignCorrespondenceInBulk = async (
   const objectId = toObjectId(id);
   if (!objectId) throwError(FORBIDDEN);
 
-  const { correspondence } = await loadModels();
-  let applied = false;
+  let ownerUnitObjectId: ObjectId | null = null;
+  let assignedToObjectId: ObjectId | null = null;
 
   if (payload.ownerUnitId !== undefined) {
     const ownerUnitId = normalizeId(payload.ownerUnitId);
-    const ownerUnitObjectId = toObjectId(ownerUnitId);
+    ownerUnitObjectId = toObjectId(ownerUnitId);
     if (!ownerUnitId || !ownerUnitObjectId) return throwError(FORBIDDEN);
 
     await assertUnitsBelongToOrganization(organizationId, [ownerUnitId]);
+  }
 
+  if (payload.assignedToId !== undefined) {
+    const assignedToId = normalizeId(payload.assignedToId);
+    assignedToObjectId = toObjectId(assignedToId);
+    if (!assignedToId || !assignedToObjectId) {
+      return throwError(FORBIDDEN);
+    }
+
+    await assertUserBelongsToOrganization(assignedToId, organizationId);
+  }
+
+  if (!ownerUnitObjectId && !assignedToObjectId) {
+    throwError("No assignment target provided");
+  }
+
+  const { correspondence } = await loadModels();
+
+  if (ownerUnitObjectId) {
     await correspondence.addRelation({
       filters: { _id: objectId },
       relations: {
@@ -1883,18 +1901,9 @@ const assignCorrespondenceInBulk = async (
       },
       replace: true,
     });
-    applied = true;
   }
 
-  if (payload.assignedToId !== undefined) {
-    const assignedToId = normalizeId(payload.assignedToId);
-    const assignedToObjectId = toObjectId(assignedToId);
-    if (!assignedToId || !assignedToObjectId) {
-      return throwError(FORBIDDEN);
-    }
-
-    await assertUserBelongsToOrganization(assignedToId, organizationId);
-
+  if (assignedToObjectId) {
     await correspondence.addRelation({
       filters: { _id: objectId },
       relations: {
@@ -1905,10 +1914,7 @@ const assignCorrespondenceInBulk = async (
       },
       replace: true,
     });
-    applied = true;
   }
-
-  if (!applied) throwError("No assignment target provided");
 
   await commitLifecycleUpdate(actor, id, {}, "assigned", { ...payload });
 };
