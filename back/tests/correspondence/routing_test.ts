@@ -51,6 +51,7 @@ const {
   markRoutingRead,
   markOverdueRoutings,
   listRoutings,
+  getRouting,
 } = await import("../../src/correspondence/service.ts");
 
 const { createCorrespondenceIndexes } = await import("../../models/mod.ts");
@@ -230,7 +231,27 @@ Deno.test("correspondence routing services (integration)", async (t) => {
     organizationIds: [organizationB],
   });
 
+  const unitHeadRole: ActiveRole = {
+    roleId: crypto.randomUUID(),
+    name: "UnitHead",
+    scopeType: "unit",
+    scopeId: unitA2,
+  };
+  const unitHeadDoc = await createUser({
+    label: "unit-head",
+    role: unitHeadRole,
+    features,
+    unitIds: [unitA2],
+    organizationIds: [organizationA],
+  });
+
   const managerActor = actor(managerDoc, managerRole);
+  const unitHeadActor = actor(
+    unitHeadDoc,
+    unitHeadRole,
+    [unitA2],
+    [organizationA],
+  );
   const authorActor = actor(authorDoc, employeeRole, [unitA], [organizationA]);
   const targetActor = actor(targetDoc, employeeRole, [unitA2], [organizationA]);
   const unitMemberActor = actor(
@@ -365,6 +386,45 @@ Deno.test("correspondence routing services (integration)", async (t) => {
     );
 
     await t.step(
+      "refer rejects malformed target ids before creating any row",
+      async () => {
+        const doc = await createRegistered("malformed-target");
+        const before = await correspondenceRouting.countDocument({
+          filters: { "correspondence._id": new ObjectId(idOf(doc)) },
+        });
+
+        await assertRejects(
+          async () =>
+            await referCorrespondence(authorActor, {
+              _id: idOf(doc),
+              routings: [
+                { toUnitId: unitA2 },
+                { toUnitId: "" },
+              ],
+            }),
+          Error,
+        );
+
+        await assertRejects(
+          async () =>
+            await referCorrespondence(authorActor, {
+              _id: idOf(doc),
+              routings: [
+                { toUnitId: unitA2 },
+                { toUnitId: unitA2, toUserId: "" },
+              ],
+            }),
+          Error,
+        );
+
+        const after = await correspondenceRouting.countDocument({
+          filters: { "correspondence._id": new ObjectId(idOf(doc)) },
+        });
+        assertEquals(after, before);
+      },
+    );
+
+    await t.step(
       "decide is limited to the target user or target unit",
       async () => {
         const doc = await createRegistered("decide-auth");
@@ -412,6 +472,37 @@ Deno.test("correspondence routing services (integration)", async (t) => {
           decision: "approve",
         });
         assertEquals(unitDecided?.status, "done");
+      },
+    );
+
+    await t.step(
+      "UnitHead of the routing target unit can get, list, and decide",
+      async () => {
+        const doc = await createRegistered("unit-head-target");
+        await referCorrespondence(authorActor, {
+          _id: idOf(doc),
+          routings: [{ toUnitId: unitA2 }],
+        });
+        const [row] = await routingRows(idOf(doc));
+
+        const fetched = await getRouting(unitHeadActor, { _id: idOf(row) });
+        assertEquals(idOf(fetched), idOf(row));
+
+        const unitHeadTasks = (await getMyTasks(unitHeadActor)).filter(
+          (task) => idOf(task.correspondence as Doc) === idOf(doc),
+        );
+        assertEquals(unitHeadTasks.map((task) => idOf(task)), [idOf(row)]);
+
+        const listed = await listRoutings(unitHeadActor, {
+          correspondenceId: idOf(doc),
+        });
+        assertEquals(listed.map((listing) => idOf(listing)), [idOf(row)]);
+
+        const decided = await decideRouting(unitHeadActor, {
+          _id: idOf(row),
+          decision: "approve",
+        });
+        assertEquals(decided?.status, "done");
       },
     );
 
@@ -517,6 +608,23 @@ Deno.test("correspondence routing services (integration)", async (t) => {
       assertEquals(idOf(unrelatedTasks[0].toUnit as Doc), unitA3);
     });
 
+    await t.step("listRoutings applies the get projection", async () => {
+      const doc = await createRegistered("projection");
+      await referCorrespondence(authorActor, {
+        _id: idOf(doc),
+        routings: [{ toUnitId: unitA2 }],
+      });
+
+      const projected = await listRoutings(managerActor, {
+        correspondenceId: idOf(doc),
+        get: { _id: 1, status: 1 },
+      });
+
+      assertEquals(projected.length, 1);
+      assertEquals(Object.keys(projected[0]).sort(), ["_id", "status"]);
+      assertEquals(projected[0].status, "pending");
+    });
+
     await t.step(
       "markOverdueRoutings flips past-due pending rows",
       async () => {
@@ -604,6 +712,32 @@ Deno.test("correspondence routing services (integration)", async (t) => {
         assert(readByUnits.some((entry) => idOf(entry) === unitA2));
         const recipients = correspondenceDoc?.recipients as Doc[];
         assert(recipients[0]?.readAt);
+      },
+    );
+
+    await t.step(
+      "markRead works for routing targets who are not recipients",
+      async () => {
+        const doc = await createRegistered("read-non-recipient");
+        await referCorrespondence(authorActor, {
+          _id: idOf(doc),
+          routings: [{ toUnitId: unitA2, toUserId: idOf(targetDoc) }],
+        });
+        const [row] = await routingRows(idOf(doc));
+
+        const read = await markRoutingRead(targetActor, { _id: idOf(row) });
+        assert(read?.readAt);
+        assertEquals(read?.status, "in_progress");
+
+        const correspondenceDoc = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(doc)) },
+        });
+        const readByUsers = correspondenceDoc?.readByUsers as Doc[];
+        assert(readByUsers.some((entry) => idOf(entry) === idOf(targetDoc)));
+        const readByUnits = correspondenceDoc?.readByUnits as Doc[];
+        assert(readByUnits.some((entry) => idOf(entry) === unitA2));
+        const recipients = correspondenceDoc?.recipients as Doc[];
+        assertEquals(recipients.length, 0);
       },
     );
   } finally {

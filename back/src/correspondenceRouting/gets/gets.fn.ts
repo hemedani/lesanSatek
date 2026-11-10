@@ -8,7 +8,7 @@ import {
 } from "../../correspondence/service.ts";
 
 export const getsFn: ActFn = async (body) => {
-  const { set } = body.details;
+  const { set, get } = body.details;
   const { activeRole, user } = await getAuth();
   const { activeRoleId: _activeRoleId, ...filter } = set as Record<
     string,
@@ -20,5 +20,8 @@ export const getsFn: ActFn = async (body) => {
     user: user as unknown as CorrespondenceUser,
   };
 
-  return await listRoutings(actor, filter as RoutingFilter);
+  return await listRoutings(actor, {
+    ...filter,
+    get,
+  } as RoutingFilter);
 };

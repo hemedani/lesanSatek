@@ -1759,13 +1759,12 @@ export const cancelCorrespondence = async (
   return updated;
 };
 
-export const markCorrespondenceRead = async (
+const applyCorrespondenceReadState = async (
   actor: CorrespondenceActor,
-  input: MarkCorrespondenceReadInput,
+  doc: Record<string, unknown>,
+  get?: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> => {
-  const doc = await loadCorrespondenceForActor(actor, input._id);
-
-  const objectId = toObjectId(input._id);
+  const objectId = toObjectId(normalizeId(doc._id));
   if (!objectId) return throwError(FORBIDDEN);
 
   const userId = normalizeId(actor.user._id);
@@ -1857,8 +1856,16 @@ export const markCorrespondenceRead = async (
 
   return await correspondence.findOne({
     filters: { _id: objectId },
-    ...(input.get ? { projection: input.get } : {}),
+    ...(get ? { projection: get } : {}),
   });
+};
+
+export const markCorrespondenceRead = async (
+  actor: CorrespondenceActor,
+  input: MarkCorrespondenceReadInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+  return await applyCorrespondenceReadState(actor, doc, input.get);
 };
 
 export type AssignCorrespondenceInput = {
@@ -2032,6 +2039,7 @@ export type RoutingFilter = {
   isBlocking?: boolean;
   page?: number;
   limit?: number;
+  get?: Record<string, unknown>;
 };
 
 export type MyTasksFilter = {
@@ -2130,6 +2138,19 @@ const routingParticipantMatches = (
   return isFromUser || isFromUnit;
 };
 
+const routingUnitMatchesScope = (
+  routing: Record<string, unknown>,
+  scopeId: string,
+): boolean =>
+  embeddedUnitMatchesScope(
+    routing.toUnit as CorrespondenceScopeDoc["ownerUnit"],
+    scopeId,
+  ) ||
+  embeddedUnitMatchesScope(
+    routing.fromUnit as CorrespondenceScopeDoc["ownerUnit"],
+    scopeId,
+  );
+
 const assertRoutingCorrespondenceScope = async (
   actor: CorrespondenceActor,
   routing: Record<string, unknown>,
@@ -2144,8 +2165,25 @@ const assertRoutingCorrespondenceScope = async (
       throwError(FORBIDDEN);
     }
   } else if (activeRole.name === "UnitHead") {
+    if (activeRole.scopeType !== "unit") throwError(FORBIDDEN);
+
+    const scopeId = normalizeId(activeRole.scopeId) ??
+      throwError(FORBIDDEN);
+
+    const roleUnit = await loadUnit(scopeId);
+    const roleOrganizationId = normalizeId(
+      (roleUnit?.organization as { _id?: unknown } | null)?._id,
+    );
+    const documentOrganizationId = normalizeId(
+      (doc.organization as { _id?: unknown } | null)?._id,
+    );
+
+    const routingTargetMatch = roleOrganizationId !== null &&
+      roleOrganizationId === documentOrganizationId &&
+      routingUnitMatchesScope(routing, scopeId);
+
     if (
-      activeRole.scopeType !== "unit" ||
+      !routingTargetMatch &&
       !matchesUnitScope(activeRole, doc as CorrespondenceScopeDoc)
     ) {
       throwError(FORBIDDEN);
@@ -2164,7 +2202,7 @@ const assertRoutingCorrespondenceScope = async (
 const assertCanAccessRouting = async (
   actor: CorrespondenceActor,
   routing: Record<string, unknown>,
-  options: { write?: boolean; decideOnly?: boolean } = {},
+  options: { decideOnly?: boolean } = {},
 ): Promise<Record<string, unknown>> => {
   const { activeRole, user } = actor;
 
@@ -2251,6 +2289,23 @@ const validateRoutingTargets = async (
   organizationId: string,
   targets: RoutingTargetInput[],
 ): Promise<void> => {
+  for (const target of targets) {
+    const toUnitId = normalizeId(target.toUnitId);
+    if (toUnitId === null || !toObjectId(toUnitId)) throwError(FORBIDDEN);
+
+    if (target.toUserId !== undefined) {
+      const toUserId = normalizeId(target.toUserId);
+      if (toUserId === null || !toObjectId(toUserId)) throwError(FORBIDDEN);
+    }
+
+    if (target.parentRoutingId !== undefined) {
+      const parentRoutingId = normalizeId(target.parentRoutingId);
+      if (parentRoutingId === null || !toObjectId(parentRoutingId)) {
+        throwError(FORBIDDEN);
+      }
+    }
+  }
+
   const unitIds = dedupe(
     targets
       .map((target) => normalizeId(target.toUnitId))
@@ -2606,8 +2661,22 @@ export const listRoutings = async (
   const visible = await visibleRoutings(actor, filter);
   const limit = filter.limit ?? 50;
   const skip = limit * ((filter.page ?? 1) - 1);
+  const page = visible.slice(skip, skip + limit);
 
-  return visible.slice(skip, skip + limit);
+  if (!filter.get || page.length === 0) return page;
+
+  const ids = page
+    .map((doc) => doc._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+  const { correspondenceRouting } = await loadModels();
+
+  return await correspondenceRouting.aggregation({
+    pipeline: [
+      { $match: { _id: { $in: ids } } },
+      { $sort: { sequence: 1, _id: 1 } },
+    ],
+    projection: filter.get,
+  }).toArray();
 };
 
 export const countRoutings = async (
@@ -2696,7 +2765,7 @@ export const updateRouting = async (
   input: UpdateRoutingInput,
 ): Promise<Record<string, unknown> | null> => {
   const routing = await loadRoutingForActor(actor, input._id);
-  await assertCanAccessRouting(actor, routing, { write: true });
+  await assertCanAccessRouting(actor, routing);
 
   const updateFields: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input.fields ?? {})) {
@@ -2962,9 +3031,10 @@ export const markRoutingRead = async (
   const routing = await loadRoutingForActor(actor, input._id);
   const correspondenceDoc = await assertCanAccessRouting(actor, routing);
 
-  const correspondenceId = routingEmbeddedId(routing.correspondence);
   const objectId = toObjectId(input._id);
-  if (!objectId || !correspondenceId) throwError(FORBIDDEN);
+  if (!objectId) throwError(FORBIDDEN);
+
+  await applyCorrespondenceReadState(actor, correspondenceDoc);
 
   const now = new Date();
   const currentStatus = String(routing.status);
@@ -2982,10 +3052,6 @@ export const markRoutingRead = async (
         updatedAt: now,
       },
     },
-  });
-
-  await markCorrespondenceRead(actor, {
-    _id: normalizeId(correspondenceDoc._id) ?? String(correspondenceId),
   });
 
   if (input.get) {
