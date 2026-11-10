@@ -3,8 +3,12 @@ import { type ActiveRole, isScopeBypass } from "../../utils/authzPolicy.ts";
 import { hasFeature } from "../../utils/checkFeature.ts";
 import type { ScopeUser } from "../../utils/readScope.ts";
 import { throwError } from "../../utils/throwError.ts";
-import { assertCorrespondenceTransition } from "../../utils/correspondenceState.ts";
+import {
+  assertCorrespondenceTransition,
+  type CorrespondenceStatus,
+} from "../../utils/correspondenceState.ts";
 import { evaluateCorrespondenceRules } from "../../utils/correspondenceRules.ts";
+import { notifyStatusChanged } from "../../utils/correspondenceNotifications.ts";
 import {
   correspondenceConfidentialityMatch,
   type CorrespondenceConfidentialityOptions,
@@ -144,6 +148,7 @@ type DbModels = {
   correspondence: DbModel;
   correspondenceCategory: DbModel;
   correspondenceTemplate: DbModel;
+  correspondenceRouting: DbModel;
   organization: DbModel;
   unit: DbModel;
   user: DbModel;
@@ -1316,4 +1321,637 @@ export const assertCanManageCorrespondence = (
   }
 
   throwError(FORBIDDEN);
+};
+
+type CorrespondenceFeature = Parameters<typeof hasFeature>[1];
+
+export type RegisterCorrespondenceInput = {
+  _id: string;
+  number?: string;
+  date?: Date | string;
+  get?: Record<string, unknown>;
+};
+
+export type SendCorrespondenceInput = {
+  _id: string;
+  note?: string;
+  get?: Record<string, unknown>;
+};
+
+export type ReceiveCorrespondenceInput = {
+  _id: string;
+  note?: string;
+  get?: Record<string, unknown>;
+};
+
+export type CompleteCorrespondenceInput = {
+  _id: string;
+  comment?: string;
+  get?: Record<string, unknown>;
+};
+
+export type ArchiveCorrespondenceInput = {
+  _id: string;
+  get?: Record<string, unknown>;
+};
+
+export type CancelCorrespondenceInput = {
+  _id: string;
+  reason: string;
+  get?: Record<string, unknown>;
+};
+
+export type MarkCorrespondenceReadInput = {
+  _id: string;
+  get?: Record<string, unknown>;
+};
+
+export type BulkCorrespondenceActionName = "archive" | "cancel" | "assign" | "read";
+
+export type BulkCorrespondencePayload = {
+  ownerUnitId?: string;
+  assignedToId?: string;
+  reason?: string;
+  note?: string;
+  comment?: string;
+};
+
+export type BulkCorrespondenceActionInput = {
+  _ids: string[];
+  action: BulkCorrespondenceActionName;
+  payload?: BulkCorrespondencePayload;
+};
+
+export type BulkCorrespondenceActionResult = {
+  succeeded: string[];
+  failed: { _id: string; error: string }[];
+};
+
+const hasFeatureForActor = (
+  activeRole: ActiveRole,
+  user: CorrespondenceUser | undefined,
+  feature: CorrespondenceFeature,
+): boolean => {
+  if (!user) return false;
+
+  return hasFeature(
+    user as unknown as Parameters<typeof hasFeature>[0],
+    feature,
+    activeRole,
+  );
+};
+
+export const assertFeatureScoped = (
+  actor: CorrespondenceActor,
+  doc: Record<string, unknown> | null | undefined,
+  feature: CorrespondenceFeature,
+): void => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return;
+  if (!doc) throwError(FORBIDDEN);
+
+  const target = doc as CorrespondenceScopeDoc;
+
+  switch (activeRole.name) {
+    case "OrgHead":
+      if (
+        matchesOrganization(activeRole, target) &&
+        hasFeatureForActor(activeRole, user, feature)
+      ) {
+        return;
+      }
+      break;
+    case "UnitHead":
+      if (
+        activeRole.scopeType === "unit" &&
+        matchesUnitScope(activeRole, target) &&
+        hasFeatureForActor(activeRole, user, feature)
+      ) {
+        return;
+      }
+      break;
+    case "Employee":
+      if (
+        isCorrespondenceParticipant(
+          target,
+          normalizeId(user?._id),
+          userUnitIds(user),
+        ) &&
+        hasFeatureForActor(activeRole, user, feature)
+      ) {
+        return;
+      }
+      break;
+    default:
+      break;
+  }
+
+  throwError(FORBIDDEN);
+};
+
+const safeNotifyStatusChanged = async (
+  correspondenceId: string,
+  previousStatus: string,
+  nextStatus: string,
+): Promise<void> => {
+  try {
+    await notifyStatusChanged(correspondenceId, previousStatus, nextStatus);
+  } catch {
+    // Notifications must never fail a lifecycle transition.
+  }
+};
+
+const commitLifecycleUpdate = async (
+  actor: CorrespondenceActor,
+  id: string,
+  fields: Record<string, unknown>,
+  action: string,
+  details?: Record<string, unknown>,
+  get?: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const now = new Date();
+  const { correspondence } = await loadModels();
+
+  return await correspondence.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: { ...fields, lastActionAt: now, updatedAt: now },
+      $push: {
+        history: buildCorrespondenceHistoryEntry(actor, action, {
+          details,
+        }),
+      },
+    },
+    projection: get,
+  });
+};
+
+const correspondenceOrganizationId = (
+  doc: Record<string, unknown>,
+): string => {
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  return organizationId;
+};
+
+const correspondenceDirection = (
+  doc: Record<string, unknown>,
+): CorrespondenceDirection => doc.direction as CorrespondenceDirection;
+
+export const registerCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: RegisterCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertFeatureScoped(actor, doc, "canManageCorrespondence");
+
+  const previousStatus = String(doc.status);
+  const direction = correspondenceDirection(doc);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Registered",
+    direction,
+  );
+
+  const organizationId = correspondenceOrganizationId(doc);
+  const registeredAt = toDate(input.date) ?? new Date();
+  let number: string;
+
+  if (input.number !== undefined) {
+    const manualNumber = input.number.trim();
+    if (!manualNumber) {
+      return throwError("Correspondence number must not be empty");
+    }
+
+    await assertManualNumberAvailable(organizationId, manualNumber);
+    number = manualNumber;
+  } else {
+    const { nextCorrespondenceNumber } = await import(
+      "../../utils/correspondenceNumbering.ts"
+    );
+    const allocated = await nextCorrespondenceNumber({
+      organizationId,
+      direction,
+      date: registeredAt,
+    });
+    number = allocated.number;
+  }
+
+  let updated: Record<string, unknown> | null;
+  try {
+    updated = await commitLifecycleUpdate(
+      actor,
+      input._id,
+      { status: "Registered", number, registeredAt },
+      "registered",
+      { number },
+      input.get,
+    );
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      return throwError(
+        "Correspondence number already exists for this organization",
+      );
+    }
+    throw error;
+  }
+
+  await safeNotifyStatusChanged(input._id, previousStatus, "Registered");
+
+  return updated;
+};
+
+export const sendCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: SendCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  if (correspondenceDirection(doc) !== "outgoing") {
+    return throwError("Only outgoing correspondence can be sent");
+  }
+
+  assertFeatureScoped(actor, doc, "canDispatchCorrespondence");
+
+  const previousStatus = String(doc.status);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Sent",
+    "outgoing",
+  );
+
+  const updated = await commitLifecycleUpdate(
+    actor,
+    input._id,
+    { status: "Sent", sentAt: new Date() },
+    "sent",
+    input.note !== undefined ? { note: input.note } : undefined,
+    input.get,
+  );
+
+  await safeNotifyStatusChanged(input._id, previousStatus, "Sent");
+
+  return updated;
+};
+
+export const receiveCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: ReceiveCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  if (correspondenceDirection(doc) !== "incoming") {
+    return throwError("Only incoming correspondence can be received");
+  }
+
+  assertFeatureScoped(actor, doc, "canManageCorrespondence");
+
+  const previousStatus = String(doc.status);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Received",
+    "incoming",
+  );
+
+  const updated = await commitLifecycleUpdate(
+    actor,
+    input._id,
+    { status: "Received", receivedAt: new Date() },
+    "received",
+    input.note !== undefined ? { note: input.note } : undefined,
+    input.get,
+  );
+
+  await safeNotifyStatusChanged(input._id, previousStatus, "Received");
+
+  return updated;
+};
+
+export const completeCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: CompleteCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertFeatureScoped(actor, doc, "canArchiveCorrespondence");
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+  const blocking = await correspondenceRouting.findOne({
+    filters: {
+      "correspondence._id": objectId,
+      isBlocking: true,
+      status: { $in: ["pending", "in_progress", "overdue"] },
+    },
+    projection: { _id: 1 },
+  });
+
+  if (blocking) {
+    return throwError(
+      "Cannot complete correspondence while blocking routings are still open",
+    );
+  }
+
+  const previousStatus = String(doc.status);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Completed",
+    correspondenceDirection(doc),
+  );
+
+  const updated = await commitLifecycleUpdate(
+    actor,
+    input._id,
+    { status: "Completed", completedAt: new Date() },
+    "completed",
+    input.comment !== undefined ? { comment: input.comment } : undefined,
+    input.get,
+  );
+
+  await safeNotifyStatusChanged(input._id, previousStatus, "Completed");
+
+  return updated;
+};
+
+export const archiveCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: ArchiveCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertFeatureScoped(actor, doc, "canArchiveCorrespondence");
+
+  const previousStatus = String(doc.status);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Archived",
+    correspondenceDirection(doc),
+  );
+
+  const updated = await commitLifecycleUpdate(
+    actor,
+    input._id,
+    { status: "Archived", archivedAt: new Date() },
+    "archived",
+    undefined,
+    input.get,
+  );
+
+  await safeNotifyStatusChanged(input._id, previousStatus, "Archived");
+
+  return updated;
+};
+
+export const cancelCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: CancelCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const reason = input.reason?.trim();
+  if (!reason) {
+    return throwError("Cancellation reason is required");
+  }
+
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertFeatureScoped(actor, doc, "canArchiveCorrespondence");
+
+  const previousStatus = String(doc.status);
+  assertCorrespondenceTransition(
+    previousStatus as CorrespondenceStatus,
+    "Cancelled",
+    correspondenceDirection(doc),
+  );
+
+  const updated = await commitLifecycleUpdate(
+    actor,
+    input._id,
+    { status: "Cancelled" },
+    "cancelled",
+    { reason },
+    input.get,
+  );
+
+  await safeNotifyStatusChanged(input._id, previousStatus, "Cancelled");
+
+  return updated;
+};
+
+export const markCorrespondenceRead = async (
+  actor: CorrespondenceActor,
+  input: MarkCorrespondenceReadInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const userId = normalizeId(actor.user._id);
+  const userObjectId = toObjectId(userId);
+  if (!userId || !userObjectId) return throwError(FORBIDDEN);
+
+  const documentOrganizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  const scopedUnitId = actor.activeRole.scopeType === "unit"
+    ? normalizeId(actor.activeRole.scopeId)
+    : null;
+  const fallbackUnitId = (actor.user.units ?? [])
+    .filter((memberUnit) =>
+      documentOrganizationId !== null &&
+      normalizeId(memberUnit?.organization?._id) === documentOrganizationId
+    )
+    .map((memberUnit) => normalizeId(memberUnit?._id))
+    .find((unitId): unitId is string => unitId !== null) ?? null;
+  const activeUnitId = scopedUnitId ?? fallbackUnitId ??
+    userUnitIds(actor.user)[0] ?? null;
+  const activeUnitObjectId = activeUnitId ? toObjectId(activeUnitId) : null;
+
+  const { correspondence } = await loadModels();
+
+  const readByUsers =
+    (doc.readByUsers as { _id?: unknown }[] | undefined) ?? [];
+  if (!readByUsers.some((entry) => normalizeId(entry?._id) === userId)) {
+    await correspondence.addRelation({
+      filters: { _id: objectId },
+      relations: {
+        readByUsers: {
+          _ids: [userObjectId],
+          relatedRelations: { readCorrespondences: true },
+        },
+      },
+    });
+  }
+
+  if (activeUnitId && activeUnitObjectId) {
+    const readByUnits =
+      (doc.readByUnits as { _id?: unknown }[] | undefined) ?? [];
+    if (!readByUnits.some((entry) => normalizeId(entry?._id) === activeUnitId)) {
+      await correspondence.addRelation({
+        filters: { _id: objectId },
+        relations: {
+          readByUnits: {
+            _ids: [activeUnitObjectId],
+            relatedRelations: { readCorrespondences: true },
+          },
+        },
+      });
+    }
+  }
+
+  const recipients = (doc.recipients as Record<string, unknown>[] | undefined) ??
+    [];
+  const readAt = new Date();
+  let changed = false;
+
+  const nextRecipients = recipients.map((recipient) => {
+    const matchesUser = normalizeId(recipient.userId) === userId;
+    const matchesUnit = activeUnitId !== null &&
+      normalizeId(recipient.unitId) === activeUnitId;
+
+    if ((matchesUser || matchesUnit) && !recipient.readAt) {
+      changed = true;
+      return { ...recipient, readAt };
+    }
+
+    return recipient;
+  });
+
+  if (changed) {
+    await correspondence.findOneAndUpdate({
+      filter: { _id: objectId },
+      update: {
+        $set: {
+          recipients: nextRecipients,
+          lastActionAt: readAt,
+          updatedAt: readAt,
+        },
+      },
+    });
+  }
+
+  return await correspondence.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+const assignCorrespondenceInBulk = async (
+  actor: CorrespondenceActor,
+  id: string,
+  payload: BulkCorrespondencePayload,
+): Promise<void> => {
+  const doc = await loadCorrespondenceForActor(actor, id);
+
+  assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+
+  if (doc.status === "Archived" || doc.status === "Cancelled") {
+    throwError("Correspondence is read-only in its current state");
+  }
+
+  const organizationId = correspondenceOrganizationId(doc);
+  const objectId = toObjectId(id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  let applied = false;
+
+  if (payload.ownerUnitId !== undefined) {
+    const ownerUnitId = normalizeId(payload.ownerUnitId);
+    const ownerUnitObjectId = toObjectId(ownerUnitId);
+    if (!ownerUnitId || !ownerUnitObjectId) return throwError(FORBIDDEN);
+
+    await assertUnitsBelongToOrganization(organizationId, [ownerUnitId]);
+
+    await correspondence.addRelation({
+      filters: { _id: objectId },
+      relations: {
+        ownerUnit: {
+          _ids: ownerUnitObjectId,
+          relatedRelations: { ownedCorrespondences: true },
+        },
+      },
+      replace: true,
+    });
+    applied = true;
+  }
+
+  if (payload.assignedToId !== undefined) {
+    const assignedToId = normalizeId(payload.assignedToId);
+    const assignedToObjectId = toObjectId(assignedToId);
+    if (!assignedToId || !assignedToObjectId) {
+      return throwError(FORBIDDEN);
+    }
+
+    await assertUserBelongsToOrganization(assignedToId, organizationId);
+
+    await correspondence.addRelation({
+      filters: { _id: objectId },
+      relations: {
+        assignedTo: {
+          _ids: assignedToObjectId,
+          relatedRelations: { assignedCorrespondences: true },
+        },
+      },
+      replace: true,
+    });
+    applied = true;
+  }
+
+  if (!applied) throwError("No assignment target provided");
+
+  await commitLifecycleUpdate(actor, id, {}, "assigned", { ...payload });
+};
+
+export const bulkCorrespondenceAction = async (
+  actor: CorrespondenceActor,
+  input: BulkCorrespondenceActionInput,
+): Promise<BulkCorrespondenceActionResult> => {
+  const succeeded: string[] = [];
+  const failed: { _id: string; error: string }[] = [];
+
+  for (const rawId of input._ids ?? []) {
+    const id = String(rawId);
+
+    try {
+      switch (input.action) {
+        case "archive":
+          await archiveCorrespondence(actor, { _id: id });
+          break;
+        case "cancel":
+          await cancelCorrespondence(actor, {
+            _id: id,
+            reason: input.payload?.reason ?? "",
+          });
+          break;
+        case "assign":
+          await assignCorrespondenceInBulk(actor, id, input.payload ?? {});
+          break;
+        case "read":
+          await markCorrespondenceRead(actor, { _id: id });
+          break;
+        default:
+          throwError("Unsupported bulk action");
+      }
+
+      succeeded.push(id);
+    } catch (error) {
+      failed.push({
+        _id: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  return { succeeded, failed };
 };

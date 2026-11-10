@@ -1,0 +1,13 @@
+import { object, objectIdValidation, optional, string } from "lesan";
+import { activeRoleMixin } from "@lib";
+import { selectStruct } from "../../../mod.ts";
+
+export const completeValidator = () =>
+  object({
+    set: object({
+      ...activeRoleMixin,
+      _id: objectIdValidation,
+      comment: optional(string()),
+    }),
+    get: selectStruct("correspondence", 2),
+  });

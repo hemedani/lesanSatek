@@ -5,6 +5,13 @@ import { updateSetup } from "./update/mod.ts";
 import { updateRelationsSetup } from "./updateRelations/mod.ts";
 import { removeSetup } from "./remove/mod.ts";
 import { countSetup } from "./count/mod.ts";
+import { registerSetup } from "./register/mod.ts";
+import { sendSetup } from "./send/mod.ts";
+import { receiveSetup } from "./receive/mod.ts";
+import { completeSetup } from "./complete/mod.ts";
+import { archiveSetup } from "./archive/mod.ts";
+import { cancelSetup } from "./cancel/mod.ts";
+import { bulkActionSetup } from "./bulkAction/mod.ts";
 
 export const correspondenceSetup = () => {
   addSetup();
@@ -14,4 +21,11 @@ export const correspondenceSetup = () => {
   updateRelationsSetup();
   removeSetup();
   countSetup();
+  registerSetup();
+  sendSetup();
+  receiveSetup();
+  completeSetup();
+  archiveSetup();
+  cancelSetup();
+  bulkActionSetup();
 };
