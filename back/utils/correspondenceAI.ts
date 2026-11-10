@@ -1,3 +1,9 @@
+import {
+  correspondence_confidentiality_array,
+  correspondence_priority_array,
+  correspondence_type_array,
+} from "../models/correspondenceConstants.ts";
+
 export type CorrespondenceType =
   | "letter"
   | "memorandum"
@@ -46,9 +52,14 @@ export type ClassifyInput = {
   content?: string;
   summary?: string;
   categories: CorrespondenceCategoryInput[];
+  confidentiality?: string;
 };
 
-export type SummarizeInput = { subject: string; content?: string };
+export type SummarizeInput = {
+  subject: string;
+  content?: string;
+  confidentiality?: string;
+};
 
 export type SuggestRoutingInput = {
   correspondence: Record<string, unknown>;
@@ -260,6 +271,17 @@ const firstSentence = (content: string): string => {
   return truncated ? `${sentence}…` : sentence;
 };
 
+const validEnumValue = <T extends readonly string[]>(
+  values: T,
+  value: unknown,
+): T[number] | undefined => {
+  if (typeof value !== "string") return undefined;
+
+  return (values as readonly string[]).includes(value)
+    ? value as T[number]
+    : undefined;
+};
+
 const normalizeClassification = (
   value: unknown,
 ): ClassificationResult => {
@@ -282,23 +304,23 @@ const normalizeClassification = (
       }))
       .filter((entity) => entity.type && entity.value)
     : [];
+  const type = validEnumValue(correspondence_type_array, record.type);
+  const priority = validEnumValue(
+    correspondence_priority_array,
+    record.priority,
+  );
+  const confidentiality = validEnumValue(
+    correspondence_confidentiality_array,
+    record.confidentiality,
+  );
 
   return {
     ...(typeof record.categoryId === "string"
       ? { categoryId: record.categoryId }
       : {}),
-    ...(typeof record.type === "string"
-      ? { type: record.type as CorrespondenceType }
-      : {}),
-    ...(typeof record.priority === "string"
-      ? { priority: record.priority as CorrespondencePriority }
-      : {}),
-    ...(typeof record.confidentiality === "string"
-      ? {
-        confidentiality: record
-          .confidentiality as CorrespondenceConfidentiality,
-      }
-      : {}),
+    ...(type ? { type } : {}),
+    ...(priority ? { priority } : {}),
+    ...(confidentiality ? { confidentiality } : {}),
     confidence: typeof record.confidence === "number" &&
         Number.isFinite(record.confidence)
       ? Math.min(1, Math.max(0, record.confidence))
@@ -410,6 +432,8 @@ export class RemoteCorrespondenceAIProvider
   }
 
   async classify(input: ClassifyInput): Promise<ClassificationResult> {
+    assertNotSecret({ confidentiality: input.confidentiality });
+
     const response = await this.post({ task: "classify", input }) as {
       result?: unknown;
     } & Record<string, unknown>;
@@ -422,6 +446,8 @@ export class RemoteCorrespondenceAIProvider
   }
 
   async summarize(input: SummarizeInput): Promise<string> {
+    assertNotSecret({ confidentiality: input.confidentiality });
+
     const response = await this.post({ task: "summarize", input }) as {
       result?: unknown;
       summary?: unknown;

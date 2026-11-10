@@ -341,7 +341,7 @@ const deterministicSuggestions = async (
 
     if (historyCount > 0) {
       score += Math.min(historyCount * 10, 30);
-      reasons.push(`+${historyCount} history`);
+      reasons.push(`+${Math.min(historyCount, 30)} history`);
     }
 
     if (headId) {
@@ -356,7 +356,7 @@ const deterministicSuggestions = async (
 
     if (openCount > 0) {
       score -= Math.min(openCount, 20);
-      reasons.push(`workload -${openCount}`);
+      reasons.push(`workload -${Math.min(openCount, 20)}`);
     }
 
     suggestions.push({

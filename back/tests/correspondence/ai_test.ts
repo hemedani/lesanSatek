@@ -7,11 +7,12 @@
  *
  * Run with: deno test --allow-all tests/correspondence/ai_test.ts
  */
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { MongoClient, ObjectId } from "lesan";
 import {
   type CorrespondenceAIProvider,
   getCorrespondenceAIProvider,
+  RemoteCorrespondenceAIProvider,
   RuleBasedCorrespondenceAIProvider,
   setCorrespondenceAIProviderForTest,
 } from "../../utils/correspondenceAI.ts";
@@ -179,6 +180,167 @@ Deno.test("rule-based correspondence AI provider", async (t) => {
       assertEquals(suggestions, []);
     },
   );
+});
+
+Deno.test("remote correspondence AI provider guards and normalization", async (t) => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  const payloads: Record<string, unknown>[] = [];
+
+  const respond = (body: Record<string, unknown>) => {
+    calls++;
+    return Promise.resolve(
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  };
+
+  globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+    const init = args[1] as RequestInit | undefined;
+    payloads.push(
+      init?.body
+        ? JSON.parse(String(init.body)) as Record<string, unknown>
+        : {},
+    );
+    return respond({
+      result: {
+        confidence: 0.8,
+        keywords: ["urgent"],
+        entities: [],
+      },
+    });
+  }) as typeof fetch;
+
+  Deno.env.set("CORRESPONDENCE_AI_URL", "https://ai.invalid/endpoint");
+
+  try {
+    const remote = new RemoteCorrespondenceAIProvider();
+
+    await t.step(
+      "classify refuses Secret input before any network request",
+      async () => {
+        await assertRejects(
+          () =>
+            remote.classify({
+              subject: "Secret subject",
+              categories: [],
+              confidentiality: "Secret",
+            }),
+          Error,
+          "Secret",
+        );
+
+        assertEquals(calls, 0);
+      },
+    );
+
+    await t.step(
+      "summarize refuses Secret input before any network request",
+      async () => {
+        await assertRejects(
+          () =>
+            remote.summarize({
+              subject: "Secret subject",
+              content: "Secret content",
+              confidentiality: "Secret",
+            }),
+          Error,
+          "Secret",
+        );
+
+        assertEquals(calls, 0);
+      },
+    );
+
+    await t.step(
+      "non-Secret classify still posts to the remote endpoint",
+      async () => {
+        const result = await remote.classify({
+          subject: "Urgent request",
+          categories: [],
+          confidentiality: "Internal",
+        });
+
+        assertEquals(calls, 1);
+        assertEquals(result.confidence, 0.8);
+        assertEquals(payloads[0].task, "classify");
+      },
+    );
+
+    await t.step(
+      "normalizes unknown enum values from remote responses",
+      async () => {
+        calls = 0;
+        globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+          const init = args[1] as RequestInit | undefined;
+          payloads.push(
+            init?.body
+              ? JSON.parse(String(init.body)) as Record<string, unknown>
+              : {},
+          );
+          return respond({
+            result: {
+              type: "bogus",
+              priority: "HyperUrgent",
+              confidentiality: "TopSecret",
+              confidence: 0.5,
+              keywords: ["x"],
+              entities: [],
+            },
+          });
+        }) as typeof fetch;
+
+        const result = await remote.classify({
+          subject: "Bogus response",
+          categories: [],
+        });
+
+        assertEquals(result.type, undefined);
+        assertEquals(result.priority, undefined);
+        assertEquals(result.confidentiality, undefined);
+        assertEquals(result.confidence, 0.5);
+      },
+    );
+
+    await t.step(
+      "keeps valid enum values from remote responses",
+      async () => {
+        calls = 0;
+        globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+          const init = args[1] as RequestInit | undefined;
+          payloads.push(
+            init?.body
+              ? JSON.parse(String(init.body)) as Record<string, unknown>
+              : {},
+          );
+          return respond({
+            result: {
+              type: "request",
+              priority: "High",
+              confidentiality: "Confidential",
+              confidence: 0.6,
+              keywords: [],
+              entities: [],
+            },
+          });
+        }) as typeof fetch;
+
+        const result = await remote.classify({
+          subject: "Valid response",
+          categories: [],
+        });
+
+        assertEquals(result.type, "request");
+        assertEquals(result.priority, "High");
+        assertEquals(result.confidentiality, "Confidential");
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    Deno.env.delete("CORRESPONDENCE_AI_URL");
+  }
 });
 
 Deno.test("correspondence routing advisor (integration)", async (t) => {

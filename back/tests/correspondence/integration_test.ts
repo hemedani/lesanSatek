@@ -30,6 +30,7 @@ type Model = {
   find: (args: unknown) => { toArray: () => Promise<Doc[]> };
   countDocument: (args: unknown) => Promise<number>;
   deleteOne: (args: unknown) => Promise<unknown>;
+  findOneAndUpdate: (args: unknown) => Promise<Doc | null>;
 };
 
 const mod = await import("../../mod.ts") as unknown as {
@@ -74,13 +75,20 @@ const {
   classifyCorrespondence,
   createCorrespondence,
   createDraftPurchasingRequestFromCorrespondence,
+  getCorrespondenceLink,
   getLinkedContext,
   linkEntity,
+  listCorrespondenceLinks,
   suggestCorrespondenceRouting,
 } = await import("../../src/correspondence/service.ts");
 const { createCorrespondenceIndexes } = await import("../../models/mod.ts");
 const { assertLinkReadAccess, loadLinkedContext, snapshotLinkedEntity } =
   await import("../../utils/correspondenceIntegration.ts");
+const { setCorrespondenceAIProviderForTest } = await import(
+  "../../utils/correspondenceAI.ts"
+);
+type AIProvider =
+  import("../../utils/correspondenceAI.ts").CorrespondenceAIProvider;
 
 type IntegrationUser = CorrespondenceUser & {
   allowWareModelIds?: string[];
@@ -743,6 +751,48 @@ Deno.test("correspondence integration safe reads (integration)", async (t) => {
     );
 
     await t.step(
+      "get and list links omit snapshots for inaccessible entities",
+      async () => {
+        const inaccessibleLink = await correspondenceLink.findOne({
+          filters: {
+            "correspondence._id": new ObjectId(correspondenceId),
+            entityId: budgetLineB,
+          },
+        }) as Doc | null;
+        assert(inaccessibleLink);
+        const inaccessibleLinkId = idOf(inaccessibleLink);
+
+        const fetched = await getCorrespondenceLink(authorActor, {
+          _id: inaccessibleLinkId,
+        }) as Doc;
+        assertEquals(fetched.entityId, budgetLineB);
+        assert(!("snapshot" in fetched));
+
+        const projected = await getCorrespondenceLink(authorActor, {
+          _id: inaccessibleLinkId,
+          get: { entityType: 1, entityId: 1, snapshot: 1 },
+        }) as Doc;
+        assertEquals(projected.entityId, budgetLineB);
+        assert(!("snapshot" in projected));
+
+        const rows = await listCorrespondenceLinks(authorActor, {
+          correspondenceId,
+        });
+        const listedInaccessible = rows.find((row) =>
+          row.entityId === budgetLineB
+        );
+        assert(listedInaccessible);
+        assert(!("snapshot" in listedInaccessible));
+
+        const listedAccessible = rows.find((row) =>
+          row.entityId === purchasingRequestId
+        );
+        assert(listedAccessible);
+        assert(listedAccessible.snapshot);
+      },
+    );
+
+    await t.step(
       "Secret correspondence loads for manager and denies unrelated user",
       async () => {
         const managerContext = await loadLinkedContext(
@@ -941,6 +991,85 @@ Deno.test("correspondence integration safe reads (integration)", async (t) => {
         assertEquals(updated.type, "request");
         assertEquals(updated.priority, "Urgent");
         assertEquals(updated.confidentiality, "Internal");
+      },
+    );
+
+    await t.step(
+      "classifyCorrespondence drops invalid enum values from the provider",
+      async () => {
+        const stub: AIProvider = {
+          classify: () =>
+            Promise.resolve({
+              type: "bogus" as never,
+              priority: "HyperUrgent" as never,
+              confidentiality: "TopSecret" as never,
+              confidence: 0.5,
+              keywords: ["x"],
+              entities: [],
+            }),
+          summarize: () => Promise.resolve(""),
+          suggestRouting: () => Promise.resolve([]),
+          draftReply: () => Promise.resolve({ subject: "", body: "" }),
+        };
+        setCorrespondenceAIProviderForTest(stub);
+
+        try {
+          const result = await classifyCorrespondence(authorActor, {
+            _id: noLinksCorrespondenceId,
+            force: true,
+          });
+
+          assertEquals(result.type, undefined);
+          assertEquals(result.priority, undefined);
+          assertEquals(result.confidentiality, undefined);
+
+          const stored = await correspondence.findOne({
+            filters: { _id: new ObjectId(noLinksCorrespondenceId) },
+          }) as Doc;
+          assertEquals(stored.type, "letter");
+          assertEquals(stored.priority, "Normal");
+          assertEquals(stored.confidentiality, "Internal");
+        } finally {
+          setCorrespondenceAIProviderForTest(null);
+        }
+      },
+    );
+
+    await t.step(
+      "classify and createDraft reject archived or cancelled correspondences",
+      async () => {
+        for (const status of ["Archived", "Cancelled"] as const) {
+          const doc = await createCorrespondence(authorActor, {
+            organizationId: organizationA,
+            direction: "internal",
+            subject: `Read-only ${status} correspondence`,
+            senderUnitId: unitA,
+            ownerUnitId: unitA,
+          }) as Doc;
+          const id = idOf(doc);
+
+          await correspondence.findOneAndUpdate({
+            filter: { _id: new ObjectId(id) },
+            update: { $set: { status } },
+          });
+
+          await assertRejects(
+            () => classifyCorrespondence(authorActor, { _id: id, force: true }),
+            Error,
+            "read-only",
+          );
+
+          await assertRejects(
+            () =>
+              createDraftPurchasingRequestFromCorrespondence(authorActor, {
+                _id: id,
+                wareModelId: hierarchy.wareModelId,
+                requestingUnitId: unitA,
+              }),
+            Error,
+            "read-only",
+          );
+        }
       },
     );
 

@@ -1,4 +1,9 @@
 import { ObjectId } from "lesan";
+import {
+  correspondence_confidentiality_array,
+  correspondence_priority_array,
+  correspondence_type_array,
+} from "../../models/correspondenceConstants.ts";
 import { type ActiveRole, isScopeBypass } from "../../utils/authzPolicy.ts";
 import { hasFeature } from "../../utils/checkFeature.ts";
 import type { ScopeUser } from "../../utils/readScope.ts";
@@ -4841,6 +4846,13 @@ const relationIdOf = (
   return normalizeId((value as Record<string, unknown>)._id);
 };
 
+const projectionSelects = (
+  projection: Record<string, unknown>,
+  key: string,
+): boolean =>
+  Object.prototype.hasOwnProperty.call(projection, key) &&
+  Boolean(projection[key]);
+
 const assertLinkWritableCorrespondence = (
   doc: Record<string, unknown>,
 ): void => {
@@ -4849,6 +4861,17 @@ const assertLinkWritableCorrespondence = (
   if (status === "Archived" || status === "Cancelled") {
     throwError("Correspondence is read-only in its current state");
   }
+};
+
+const validClassificationValue = <T extends readonly string[]>(
+  values: T,
+  value: unknown,
+): T[number] | undefined => {
+  if (typeof value !== "string") return undefined;
+
+  return (values as readonly string[]).includes(value)
+    ? value as T[number]
+    : undefined;
 };
 
 const assertCanUseCorrespondenceAI = (actor: CorrespondenceActor): void => {
@@ -5017,12 +5040,37 @@ export const getCorrespondenceLink = async (
 
   await loadCorrespondenceForActor(actor, correspondenceId);
 
-  if (!input.get) return link;
+  let linkAccessible = true;
+  try {
+    await assertLinkReadAccess(
+      actor.activeRole,
+      actor.user,
+      String(link.entityType) as LinkEntityType,
+      String(link.entityId),
+    );
+  } catch {
+    linkAccessible = false;
+  }
 
-  return await correspondenceLink.findOne({
+  if (!input.get) {
+    if (!linkAccessible) delete link.snapshot;
+
+    return link;
+  }
+
+  const projection = { ...input.get, entityType: 1, entityId: 1 };
+  const projected = await correspondenceLink.findOne({
     filters: { _id: objectId },
-    projection: input.get,
+    projection,
   });
+
+  if (!projected) return null;
+
+  if (!linkAccessible) delete projected.snapshot;
+  if (!projectionSelects(input.get, "entityType")) delete projected.entityType;
+  if (!projectionSelects(input.get, "entityId")) delete projected.entityId;
+
+  return projected;
 };
 
 const correspondenceLinkConditions = async (
@@ -5068,14 +5116,38 @@ export const listCorrespondenceLinks = async (
     : 50;
   const page = Math.max(1, Math.floor(filter.page ?? 1));
   const skip = limit * (page - 1);
+  const get = filter.get;
+  const projection = get ? { ...get, entityType: 1, entityId: 1 } : undefined;
 
-  return await correspondenceLink.find({
+  const rows = await correspondenceLink.find({
     filters: combineConditions(conditions),
     sort: { _id: -1 },
     skip,
     limit,
-    ...(filter.get ? { projection: filter.get } : {}),
+    ...(projection ? { projection } : {}),
   }).toArray();
+
+  for (const row of rows) {
+    let linkAccessible = true;
+    try {
+      await assertLinkReadAccess(
+        actor.activeRole,
+        actor.user,
+        String(row.entityType) as LinkEntityType,
+        String(row.entityId),
+      );
+    } catch {
+      linkAccessible = false;
+    }
+
+    if (!linkAccessible) delete row.snapshot;
+    if (get) {
+      if (!projectionSelects(get, "entityType")) delete row.entityType;
+      if (!projectionSelects(get, "entityId")) delete row.entityId;
+    }
+  }
+
+  return rows;
 };
 
 export const countCorrespondenceLinks = async (
@@ -5137,6 +5209,7 @@ export const classifyCorrespondence = async (
   const doc = await loadCorrespondenceForActor(actor, input._id);
 
   assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+  assertLinkWritableCorrespondence(doc);
   assertCanUseCorrespondenceAI(actor);
 
   const organizationId = normalizeId(
@@ -5173,6 +5246,9 @@ export const classifyCorrespondence = async (
       subject: String(doc.subject ?? ""),
       content: typeof doc.content === "string" ? doc.content : undefined,
       summary: typeof doc.summary === "string" ? doc.summary : undefined,
+      confidentiality: typeof doc.confidentiality === "string"
+        ? doc.confidentiality
+        : undefined,
       categories,
     });
   } catch {
@@ -5195,6 +5271,18 @@ export const classifyCorrespondence = async (
     ? classification.confidence
     : 0;
   const categoryId = normalizeId(classification.categoryId);
+  const validType = validClassificationValue(
+    correspondence_type_array,
+    classification.type,
+  );
+  const validPriority = validClassificationValue(
+    correspondence_priority_array,
+    classification.priority,
+  );
+  const validConfidentiality = validClassificationValue(
+    correspondence_confidentiality_array,
+    classification.confidentiality,
+  );
   const currentType = String(doc.type ?? "letter");
   const currentPriority = String(doc.priority ?? "Normal");
   const hasCategory = relationIdOf(doc, "category") !== null;
@@ -5230,9 +5318,9 @@ export const classifyCorrespondence = async (
       lastActionAt: now,
     };
 
-    if (classification.type) updateFields.type = classification.type;
-    if (classification.priority) {
-      updateFields.priority = classification.priority;
+    if (validType) updateFields.type = validType;
+    if (validPriority) {
+      updateFields.priority = validPriority;
     }
 
     await correspondence.findOneAndUpdate({
@@ -5245,8 +5333,8 @@ export const classifyCorrespondence = async (
               confidence,
               keywords,
               categoryId: validCategoryId ?? undefined,
-              type: classification.type,
-              priority: classification.priority,
+              type: validType,
+              priority: validPriority,
             }),
           }),
         },
@@ -5256,11 +5344,9 @@ export const classifyCorrespondence = async (
 
   return {
     ...(categoryId ? { categoryId } : {}),
-    ...(classification.type ? { type: classification.type } : {}),
-    ...(classification.priority ? { priority: classification.priority } : {}),
-    ...(classification.confidentiality
-      ? { confidentiality: classification.confidentiality }
-      : {}),
+    ...(validType ? { type: validType } : {}),
+    ...(validPriority ? { priority: validPriority } : {}),
+    ...(validConfidentiality ? { confidentiality: validConfidentiality } : {}),
     confidence,
     keywords,
     entities,
@@ -5348,6 +5434,7 @@ export const createDraftPurchasingRequestFromCorrespondence = async (
   const doc = await loadCorrespondenceForActor(actor, input._id);
 
   assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+  assertLinkWritableCorrespondence(doc);
 
   if (
     !hasFeatureForActor(
