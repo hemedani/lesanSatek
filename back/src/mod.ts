@@ -36,6 +36,9 @@ import { journalEntrySetup } from "./journalEntry/mod.ts";
 import { journalEntryLineSetup } from "./journalEntryLine/mod.ts";
 import { correspondenceSetup } from "./correspondence/mod.ts";
 import { correspondenceRoutingSetup } from "./correspondenceRouting/mod.ts";
+import { correspondenceTemplateSetup } from "./correspondenceTemplate/mod.ts";
+import { correspondenceCategorySetup } from "./correspondenceCategory/mod.ts";
+import { correspondenceSignatureSetup } from "./correspondenceSignature/mod.ts";
 
 export const functionsSetup = () => {
   userSetup();
@@ -75,4 +78,7 @@ export const functionsSetup = () => {
   journalEntryLineSetup();
   correspondenceSetup();
   correspondenceRoutingSetup();
+  correspondenceTemplateSetup();
+  correspondenceCategorySetup();
+  correspondenceSignatureSetup();
 };
