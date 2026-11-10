@@ -12,6 +12,9 @@ import { completeSetup } from "./complete/mod.ts";
 import { archiveSetup } from "./archive/mod.ts";
 import { cancelSetup } from "./cancel/mod.ts";
 import { bulkActionSetup } from "./bulkAction/mod.ts";
+import { referSetup } from "./refer/mod.ts";
+import { assignSetup } from "./assign/mod.ts";
+import { markReadSetup } from "./markRead/mod.ts";
 
 export const correspondenceSetup = () => {
   addSetup();
@@ -28,4 +31,7 @@ export const correspondenceSetup = () => {
   archiveSetup();
   cancelSetup();
   bulkActionSetup();
+  referSetup();
+  assignSetup();
+  markReadSetup();
 };

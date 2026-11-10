@@ -1,0 +1,27 @@
+import type { ActFn } from "lesan";
+import { getAuth } from "../../../utils/grantAccess.ts";
+import {
+  type CorrespondenceActor,
+  type CorrespondenceUser,
+  updateRouting,
+} from "../../correspondence/service.ts";
+
+export const updateFn: ActFn = async (body) => {
+  const { set, get } = body.details;
+  const { activeRole, user } = await getAuth();
+  const { activeRoleId: _activeRoleId, _id, ...fields } = set as Record<
+    string,
+    unknown
+  >;
+
+  const actor: CorrespondenceActor = {
+    activeRole,
+    user: user as unknown as CorrespondenceUser,
+  };
+
+  return await updateRouting(actor, {
+    _id: String(_id),
+    fields,
+    get,
+  });
+};

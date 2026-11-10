@@ -5,15 +5,19 @@ import type { ScopeUser } from "../../utils/readScope.ts";
 import { throwError } from "../../utils/throwError.ts";
 import {
   assertCorrespondenceTransition,
+  canTransition,
   type CorrespondenceStatus,
 } from "../../utils/correspondenceState.ts";
 import { evaluateCorrespondenceRules } from "../../utils/correspondenceRules.ts";
-import { notifyStatusChanged } from "../../utils/correspondenceNotifications.ts";
+import {
+  notifyRoutingCreated,
+  notifyStatusChanged,
+} from "../../utils/correspondenceNotifications.ts";
 import {
   correspondenceConfidentialityMatch,
   type CorrespondenceConfidentialityOptions,
-  type CorrespondenceScopeDoc,
   correspondenceReadMatch,
+  type CorrespondenceScopeDoc,
   isCorrespondenceParticipant,
 } from "./readScope.ts";
 
@@ -390,7 +394,9 @@ export const assertCanCreateCorrespondence = async (
         const unitDoc = await loadUnit(unitId);
         if (
           !unitDoc ||
-          normalizeId((unitDoc.organization as { _id?: unknown } | null)?._id) !==
+          normalizeId(
+              (unitDoc.organization as { _id?: unknown } | null)?._id,
+            ) !==
             organizationIdValue ||
           !embeddedUnitMatchesScope(unitDoc, scopeId)
         ) {
@@ -411,7 +417,9 @@ export const assertCanCreateCorrespondence = async (
         const unitDoc = await loadUnit(unitId);
         if (
           !unitDoc ||
-          normalizeId((unitDoc.organization as { _id?: unknown } | null)?._id) !==
+          normalizeId(
+              (unitDoc.organization as { _id?: unknown } | null)?._id,
+            ) !==
             organizationIdValue ||
           !unitIsWithinUserUnits(user, unitDoc)
         ) {
@@ -1366,7 +1374,11 @@ export type MarkCorrespondenceReadInput = {
   get?: Record<string, unknown>;
 };
 
-export type BulkCorrespondenceActionName = "archive" | "cancel" | "assign" | "read";
+export type BulkCorrespondenceActionName =
+  | "archive"
+  | "cancel"
+  | "assign"
+  | "read";
 
 export type BulkCorrespondencePayload = {
   ownerUnitId?: string;
@@ -1486,7 +1498,7 @@ const commitLifecycleUpdate = async (
         }),
       },
     },
-    projection: get,
+    ...(get ? { projection: get } : {}),
   });
 };
 
@@ -1779,8 +1791,8 @@ export const markCorrespondenceRead = async (
 
   const { correspondence } = await loadModels();
 
-  const readByUsers =
-    (doc.readByUsers as { _id?: unknown }[] | undefined) ?? [];
+  const readByUsers = (doc.readByUsers as { _id?: unknown }[] | undefined) ??
+    [];
   if (!readByUsers.some((entry) => normalizeId(entry?._id) === userId)) {
     await correspondence.addRelation({
       filters: { _id: objectId },
@@ -1794,9 +1806,11 @@ export const markCorrespondenceRead = async (
   }
 
   if (activeUnitId && activeUnitObjectId) {
-    const readByUnits =
-      (doc.readByUnits as { _id?: unknown }[] | undefined) ?? [];
-    if (!readByUnits.some((entry) => normalizeId(entry?._id) === activeUnitId)) {
+    const readByUnits = (doc.readByUnits as { _id?: unknown }[] | undefined) ??
+      [];
+    if (
+      !readByUnits.some((entry) => normalizeId(entry?._id) === activeUnitId)
+    ) {
       await correspondence.addRelation({
         filters: { _id: objectId },
         relations: {
@@ -1809,8 +1823,9 @@ export const markCorrespondenceRead = async (
     }
   }
 
-  const recipients = (doc.recipients as Record<string, unknown>[] | undefined) ??
-    [];
+  const recipients =
+    (doc.recipients as Record<string, unknown>[] | undefined) ??
+      [];
   const readAt = new Date();
   let changed = false;
 
@@ -1846,12 +1861,19 @@ export const markCorrespondenceRead = async (
   });
 };
 
-const assignCorrespondenceInBulk = async (
+export type AssignCorrespondenceInput = {
+  _id: string;
+  ownerUnitId?: string;
+  assignedToId?: string;
+  comment?: string;
+  get?: Record<string, unknown>;
+};
+
+export const assignCorrespondence = async (
   actor: CorrespondenceActor,
-  id: string,
-  payload: BulkCorrespondencePayload,
-): Promise<void> => {
-  const doc = await loadCorrespondenceForActor(actor, id);
+  input: AssignCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
 
   assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
 
@@ -1860,22 +1882,22 @@ const assignCorrespondenceInBulk = async (
   }
 
   const organizationId = correspondenceOrganizationId(doc);
-  const objectId = toObjectId(id);
+  const objectId = toObjectId(input._id);
   if (!objectId) throwError(FORBIDDEN);
 
   let ownerUnitObjectId: ObjectId | null = null;
   let assignedToObjectId: ObjectId | null = null;
 
-  if (payload.ownerUnitId !== undefined) {
-    const ownerUnitId = normalizeId(payload.ownerUnitId);
+  if (input.ownerUnitId !== undefined) {
+    const ownerUnitId = normalizeId(input.ownerUnitId);
     ownerUnitObjectId = toObjectId(ownerUnitId);
     if (!ownerUnitId || !ownerUnitObjectId) return throwError(FORBIDDEN);
 
     await assertUnitsBelongToOrganization(organizationId, [ownerUnitId]);
   }
 
-  if (payload.assignedToId !== undefined) {
-    const assignedToId = normalizeId(payload.assignedToId);
+  if (input.assignedToId !== undefined) {
+    const assignedToId = normalizeId(input.assignedToId);
     assignedToObjectId = toObjectId(assignedToId);
     if (!assignedToId || !assignedToObjectId) {
       return throwError(FORBIDDEN);
@@ -1916,7 +1938,23 @@ const assignCorrespondenceInBulk = async (
     });
   }
 
-  await commitLifecycleUpdate(actor, id, {}, "assigned", { ...payload });
+  await commitLifecycleUpdate(
+    actor,
+    input._id,
+    {},
+    "assigned",
+    stripUndefined({
+      ownerUnitId: input.ownerUnitId,
+      assignedToId: input.assignedToId,
+      comment: input.comment,
+    }),
+    input.get,
+  );
+
+  return await correspondence.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
 };
 
 export const bulkCorrespondenceAction = async (
@@ -1941,7 +1979,10 @@ export const bulkCorrespondenceAction = async (
           });
           break;
         case "assign":
-          await assignCorrespondenceInBulk(actor, id, input.payload ?? {});
+          await assignCorrespondence(actor, {
+            _id: id,
+            ...(input.payload ?? {}),
+          });
           break;
         case "read":
           await markCorrespondenceRead(actor, { _id: id });
@@ -1960,4 +2001,1031 @@ export const bulkCorrespondenceAction = async (
   }
 
   return { succeeded, failed };
+};
+
+export type RoutingTargetInput = {
+  toUnitId: string;
+  toUserId?: string;
+  action?: string;
+  instruction?: string;
+  dueDate?: Date | string;
+  isUrgent?: boolean;
+  isBlocking?: boolean;
+  isCc?: boolean;
+  parentRoutingId?: string;
+};
+
+export type ReferCorrespondenceInput = {
+  _id: string;
+  routings: RoutingTargetInput[];
+  comment?: string;
+  get?: Record<string, unknown>;
+};
+
+export type RoutingFilter = {
+  correspondenceId?: string;
+  toUserId?: string;
+  toUnitId?: string;
+  fromUserId?: string;
+  status?: string | string[];
+  action?: string;
+  isBlocking?: boolean;
+  page?: number;
+  limit?: number;
+};
+
+export type MyTasksFilter = {
+  status?: string | string[];
+  action?: string;
+  dueBefore?: Date | string;
+  page?: number;
+  limit?: number;
+};
+
+export type DecideRoutingInput = {
+  _id: string;
+  decision: "approve" | "reject";
+  comment?: string;
+  get?: Record<string, unknown>;
+};
+
+export type CompleteRoutingInput = {
+  _id: string;
+  comment?: string;
+  get?: Record<string, unknown>;
+};
+
+export type MarkRoutingReadInput = {
+  _id: string;
+  get?: Record<string, unknown>;
+};
+
+export type UpdateRoutingInput = {
+  _id: string;
+  fields: Record<string, unknown>;
+  get?: Record<string, unknown>;
+};
+
+const OPEN_ROUTING_STATUSES = ["pending", "in_progress", "overdue"] as const;
+
+const ROUTING_MUTABLE_FIELDS = new Set([
+  "action",
+  "status",
+  "sequence",
+  "instruction",
+  "dueDate",
+  "isUrgent",
+  "isBlocking",
+  "comment",
+  "metadata",
+]);
+
+const routingEmbeddedId = (
+  value: unknown,
+): string | null => normalizeId((value as { _id?: unknown } | null)?._id);
+
+const isOpenRoutingStatus = (status: unknown): boolean =>
+  OPEN_ROUTING_STATUSES.includes(
+    String(status) as typeof OPEN_ROUTING_STATUSES[number],
+  );
+
+const loadRoutingCorrespondence = async (
+  routing: Record<string, unknown>,
+): Promise<Record<string, unknown>> => {
+  const correspondenceId = routingEmbeddedId(routing.correspondence);
+  const objectId = toObjectId(correspondenceId);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  const doc = await correspondence.findOne({ filters: { _id: objectId } });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  return doc;
+};
+
+const routingParticipantMatches = (
+  actor: CorrespondenceActor,
+  routing: Record<string, unknown>,
+  options: { decideOnly?: boolean } = {},
+): boolean => {
+  const { user } = actor;
+  const userId = normalizeId(user._id);
+  const unitIds = userUnitIds(user);
+
+  const toUserId = routingEmbeddedId(routing.toUser);
+  const fromUserId = routingEmbeddedId(routing.fromUser);
+  const toUnitId = routingEmbeddedId(routing.toUnit);
+  const fromUnitId = routingEmbeddedId(routing.fromUnit);
+
+  const isTargetUser = userId !== null && userId === toUserId;
+  const isTargetUnit = toUnitId !== null && unitIds.includes(toUnitId);
+
+  if (isTargetUser || isTargetUnit) return true;
+  if (options.decideOnly) return false;
+
+  const isFromUser = userId !== null && userId === fromUserId;
+  const isFromUnit = fromUnitId !== null && unitIds.includes(fromUnitId);
+
+  return isFromUser || isFromUnit;
+};
+
+const assertRoutingCorrespondenceScope = async (
+  actor: CorrespondenceActor,
+  routing: Record<string, unknown>,
+): Promise<Record<string, unknown>> => {
+  const { activeRole, user } = actor;
+  const doc = await loadRoutingCorrespondence(routing);
+
+  if (isScopeBypass(activeRole, user)) return doc;
+
+  if (activeRole.name === "OrgHead") {
+    if (!matchesOrganization(activeRole, doc as CorrespondenceScopeDoc)) {
+      throwError(FORBIDDEN);
+    }
+  } else if (activeRole.name === "UnitHead") {
+    if (
+      activeRole.scopeType !== "unit" ||
+      !matchesUnitScope(activeRole, doc as CorrespondenceScopeDoc)
+    ) {
+      throwError(FORBIDDEN);
+    }
+  }
+
+  await assertCorrespondenceConfidentiality(
+    activeRole,
+    user,
+    doc as CorrespondenceScopeDoc,
+  );
+
+  return doc;
+};
+
+const assertCanAccessRouting = async (
+  actor: CorrespondenceActor,
+  routing: Record<string, unknown>,
+  options: { write?: boolean; decideOnly?: boolean } = {},
+): Promise<Record<string, unknown>> => {
+  const { activeRole, user } = actor;
+
+  if (
+    !isScopeBypass(activeRole, user) &&
+    !routingParticipantMatches(actor, routing, {
+      decideOnly: options.decideOnly,
+    })
+  ) {
+    throwError(FORBIDDEN);
+  }
+
+  return await assertRoutingCorrespondenceScope(actor, routing);
+};
+
+const loadRoutingForActor = async (
+  _actor: CorrespondenceActor,
+  id: string,
+): Promise<Record<string, unknown>> => {
+  const objectId = toObjectId(id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+  const routing = await correspondenceRouting.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!routing) return throwError(FORBIDDEN);
+
+  return routing;
+};
+
+const resolveRoutingFromUnitId = async (
+  actor: CorrespondenceActor,
+  doc: Record<string, unknown>,
+  organizationId: string,
+): Promise<string> => {
+  const { activeRole, user } = actor;
+  const scopedUnitId = activeRole.scopeType === "unit"
+    ? normalizeId(activeRole.scopeId)
+    : null;
+
+  const candidates = dedupe([
+    ...(scopedUnitId ? [scopedUnitId] : []),
+    ...userUnitIds(user),
+    normalizeId((doc.ownerUnit as { _id?: unknown } | null)?._id),
+    normalizeId((doc.senderUnit as { _id?: unknown } | null)?._id),
+  ].filter((candidate): candidate is string => candidate !== null));
+
+  for (const candidate of candidates) {
+    const unitDoc = await loadUnit(candidate);
+    if (
+      unitDoc &&
+      normalizeId((unitDoc.organization as { _id?: unknown } | null)?._id) ===
+        organizationId
+    ) {
+      return candidate;
+    }
+  }
+
+  return throwError(FORBIDDEN);
+};
+
+const maxRoutingSequence = async (
+  correspondenceId: string,
+): Promise<number> => {
+  const objectId = toObjectId(correspondenceId);
+  if (!objectId) return 0;
+
+  const { correspondenceRouting } = await loadModels();
+  const rows = await correspondenceRouting.aggregation({
+    pipeline: [
+      { $match: { "correspondence._id": objectId } },
+      { $sort: { sequence: -1 } },
+      { $limit: 1 },
+    ],
+  }).toArray();
+
+  return rows.length === 0 ? 0 : Number(rows[0].sequence) || 0;
+};
+
+const validateRoutingTargets = async (
+  correspondenceId: string,
+  organizationId: string,
+  targets: RoutingTargetInput[],
+): Promise<void> => {
+  const unitIds = dedupe(
+    targets
+      .map((target) => normalizeId(target.toUnitId))
+      .filter((id): id is string => id !== null),
+  );
+
+  await assertUnitsBelongToOrganization(organizationId, unitIds);
+
+  for (const target of targets) {
+    const toUserId = normalizeId(target.toUserId);
+    if (toUserId === null) continue;
+
+    await assertUserBelongsToOrganization(toUserId, organizationId);
+  }
+
+  const correspondenceObjectId = toObjectId(correspondenceId);
+  if (!correspondenceObjectId) throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+
+  for (const target of targets) {
+    const parentRoutingId = normalizeId(target.parentRoutingId);
+    if (parentRoutingId === null) continue;
+
+    const parentObjectId = toObjectId(parentRoutingId);
+    if (!parentObjectId) throwError(FORBIDDEN);
+
+    const parent = await correspondenceRouting.findOne({
+      filters: {
+        _id: parentObjectId,
+        "correspondence._id": correspondenceObjectId,
+      },
+      projection: { _id: 1 },
+    });
+
+    if (!parent) throwError(FORBIDDEN);
+  }
+};
+
+const createRoutingRow = async (
+  actor: CorrespondenceActor,
+  correspondenceId: string,
+  fromUnitId: string,
+  target: RoutingTargetInput,
+  sequence: number,
+): Promise<Record<string, unknown> | null> => {
+  const { user } = actor;
+  const correspondenceObjectId = toObjectId(correspondenceId);
+  const fromUnitObjectId = toObjectId(fromUnitId);
+  const fromUserObjectId = toObjectId(user._id);
+  const toUnitObjectId = toObjectId(target.toUnitId);
+  const toUserObjectId = toObjectId(target.toUserId);
+  const parentRoutingObjectId = toObjectId(target.parentRoutingId);
+
+  if (
+    !correspondenceObjectId ||
+    !fromUnitObjectId ||
+    !fromUserObjectId ||
+    !toUnitObjectId
+  ) {
+    return throwError(FORBIDDEN);
+  }
+
+  const isCc = target.isCc === true;
+  const now = new Date();
+
+  const doc = stripUndefined({
+    action: isCc ? "cc" : target.action ?? "refer",
+    status: isCc ? "done" : "pending",
+    sequence,
+    instruction: target.instruction,
+    dueDate: toDate(target.dueDate),
+    isUrgent: target.isUrgent ?? false,
+    isBlocking: isCc ? false : target.isBlocking ?? true,
+    ...(isCc ? { completedAt: now } : {}),
+  });
+
+  const relations: Record<string, unknown> = {
+    correspondence: {
+      _ids: correspondenceObjectId,
+      relatedRelations: { routings: true },
+    },
+    fromUnit: {
+      _ids: fromUnitObjectId,
+      relatedRelations: { outgoingRoutings: true },
+    },
+    fromUser: {
+      _ids: fromUserObjectId,
+      relatedRelations: { sentRoutings: true },
+    },
+    toUnit: {
+      _ids: toUnitObjectId,
+      relatedRelations: { incomingRoutings: true },
+    },
+  };
+
+  if (toUserObjectId) {
+    relations.toUser = {
+      _ids: toUserObjectId,
+      relatedRelations: { assignedRoutings: true },
+    };
+  }
+
+  if (parentRoutingObjectId) {
+    relations.parentRouting = {
+      _ids: parentRoutingObjectId,
+      relatedRelations: { childRoutings: true },
+    };
+  }
+
+  const { correspondenceRouting } = await loadModels();
+  const created = await correspondenceRouting.insertOne({ doc, relations });
+
+  if (created?._id) {
+    try {
+      await notifyRoutingCreated(String(created._id));
+    } catch {
+      // Notifications must never fail routing creation.
+    }
+  }
+
+  return created;
+};
+
+const createRoutingRowsForActor = async (
+  actor: CorrespondenceActor,
+  input: ReferCorrespondenceInput,
+): Promise<{
+  correspondence: Record<string, unknown> | null;
+  created: (Record<string, unknown> | null)[];
+}> => {
+  const targets = input.routings ?? [];
+  if (targets.length === 0) {
+    throwError("At least one routing target is required");
+  }
+
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+
+  const currentStatus = String(doc.status);
+  if (currentStatus === "Draft") {
+    throwError("Correspondence must be registered before routing");
+  }
+  if (currentStatus === "Archived" || currentStatus === "Cancelled") {
+    throwError("Correspondence is read-only in its current state");
+  }
+
+  const organizationId = correspondenceOrganizationId(doc);
+  await validateRoutingTargets(input._id, organizationId, targets);
+
+  const fromUnitId = await resolveRoutingFromUnitId(
+    actor,
+    doc,
+    organizationId,
+  );
+  const startSequence = await maxRoutingSequence(input._id);
+  const created: (Record<string, unknown> | null)[] = [];
+
+  for (const [index, target] of targets.entries()) {
+    created.push(
+      await createRoutingRow(
+        actor,
+        input._id,
+        fromUnitId,
+        target,
+        startSequence + index + 1,
+      ),
+    );
+  }
+
+  const fields: Record<string, unknown> = {};
+  const direction = correspondenceDirection(doc);
+  let nextStatus = currentStatus;
+
+  if (
+    currentStatus === "Registered" &&
+    canTransition("Registered", "InProgress", direction)
+  ) {
+    fields.status = "InProgress";
+    nextStatus = "InProgress";
+  }
+
+  const routingIds = created
+    .map((routing) => normalizeId(routing?._id))
+    .filter((id): id is string => id !== null);
+
+  const updated = await commitLifecycleUpdate(
+    actor,
+    input._id,
+    fields,
+    "referred",
+    {
+      routingIds,
+      count: routingIds.length,
+      ...(input.comment ? { comment: input.comment } : {}),
+    },
+    input.get,
+  );
+
+  if (nextStatus !== currentStatus) {
+    await safeNotifyStatusChanged(input._id, currentStatus, nextStatus);
+  }
+
+  return { correspondence: updated, created };
+};
+
+export const referCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: ReferCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const { correspondence } = await createRoutingRowsForActor(actor, input);
+  return correspondence;
+};
+
+export const addRouting = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    routing: RoutingTargetInput;
+    comment?: string;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const { created } = await createRoutingRowsForActor(actor, {
+    _id: input._id,
+    routings: [input.routing],
+    comment: input.comment,
+  });
+
+  const routingId = normalizeId(created[0]?._id);
+  if (!routingId) return null;
+
+  const objectId = toObjectId(routingId);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+  return await correspondenceRouting.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+const buildRoutingFilter = (
+  filter: RoutingFilter = {},
+): Record<string, unknown>[] => {
+  const conditions: Record<string, unknown>[] = [];
+
+  const relationFilters: [string | undefined, string][] = [
+    [filter.correspondenceId, "correspondence._id"],
+    [filter.toUserId, "toUser._id"],
+    [filter.toUnitId, "toUnit._id"],
+    [filter.fromUserId, "fromUser._id"],
+  ];
+
+  for (const [id, field] of relationFilters) {
+    const objectId = toObjectId(id);
+    if (objectId) conditions.push({ [field]: objectId });
+  }
+
+  if (filter.status !== undefined) {
+    conditions.push({
+      status: Array.isArray(filter.status)
+        ? { $in: filter.status }
+        : filter.status,
+    });
+  }
+
+  if (filter.action !== undefined) {
+    conditions.push({ action: filter.action });
+  }
+
+  if (filter.isBlocking !== undefined) {
+    conditions.push({ isBlocking: filter.isBlocking });
+  }
+
+  return conditions;
+};
+
+const addParticipantFilter = (
+  actor: CorrespondenceActor,
+  conditions: Record<string, unknown>[],
+  options: { targetsOnly?: boolean } = {},
+): boolean => {
+  const { activeRole, user } = actor;
+
+  if (!options.targetsOnly && isScopeBypass(activeRole, user)) return true;
+
+  const userId = toObjectId(user._id);
+  const unitIds = userUnitIds(user)
+    .map((unitId) => toObjectId(unitId))
+    .filter((unitId): unitId is ObjectId => unitId !== null);
+
+  const clauses: Record<string, unknown>[] = [];
+
+  if (userId) {
+    clauses.push({ "toUser._id": userId });
+    if (!options.targetsOnly) clauses.push({ "fromUser._id": userId });
+  }
+
+  if (unitIds.length > 0) {
+    clauses.push({ "toUnit._id": { $in: unitIds } });
+    if (!options.targetsOnly) {
+      clauses.push({ "fromUnit._id": { $in: unitIds } });
+    }
+  }
+
+  if (clauses.length === 0) return false;
+
+  conditions.push(clauses.length === 1 ? clauses[0] : { $or: clauses });
+  return true;
+};
+
+const visibleRoutings = async (
+  actor: CorrespondenceActor,
+  filter: RoutingFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions = buildRoutingFilter(filter);
+
+  if (!addParticipantFilter(actor, conditions)) return [];
+
+  const match = conditions.length === 0
+    ? {}
+    : conditions.length === 1
+    ? conditions[0]
+    : { $and: conditions };
+
+  const { correspondenceRouting } = await loadModels();
+  const rows = await correspondenceRouting.aggregation({
+    pipeline: [
+      { $match: match },
+      { $sort: { sequence: 1, _id: 1 } },
+    ],
+  }).toArray();
+
+  const visible: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    try {
+      await assertCanAccessRouting(actor, row);
+      visible.push(row);
+    } catch {
+      // Unreadable correspondence or out-of-scope routing.
+    }
+  }
+
+  return visible;
+};
+
+export const listRoutings = async (
+  actor: CorrespondenceActor,
+  filter: RoutingFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const visible = await visibleRoutings(actor, filter);
+  const limit = filter.limit ?? 50;
+  const skip = limit * ((filter.page ?? 1) - 1);
+
+  return visible.slice(skip, skip + limit);
+};
+
+export const countRoutings = async (
+  actor: CorrespondenceActor,
+  filter: RoutingFilter = {},
+): Promise<number> => (await visibleRoutings(actor, filter)).length;
+
+export const getMyTasks = async (
+  actor: CorrespondenceActor,
+  input: MyTasksFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions: Record<string, unknown>[] = [];
+
+  if (!addParticipantFilter(actor, conditions, { targetsOnly: true })) {
+    return [];
+  }
+
+  if (input.status !== undefined) {
+    conditions.push({
+      status: Array.isArray(input.status)
+        ? { $in: input.status }
+        : input.status,
+    });
+  }
+
+  if (input.action !== undefined) {
+    conditions.push({ action: input.action });
+  }
+
+  const dueBefore = toDate(input.dueBefore);
+  if (dueBefore) {
+    conditions.push({ dueDate: { $lte: dueBefore } });
+  }
+
+  const match = conditions.length === 0
+    ? {}
+    : conditions.length === 1
+    ? conditions[0]
+    : { $and: conditions };
+
+  const { correspondenceRouting } = await loadModels();
+  const rows = await correspondenceRouting.aggregation({
+    pipeline: [
+      { $match: match },
+      { $sort: { dueDate: 1, sequence: 1, _id: 1 } },
+    ],
+  }).toArray();
+
+  const visible: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    try {
+      await assertCanAccessRouting(actor, row);
+      visible.push(row);
+    } catch {
+      // Unreadable correspondence or out-of-scope routing.
+    }
+  }
+
+  const limit = input.limit ?? 50;
+  const skip = limit * ((input.page ?? 1) - 1);
+
+  return visible.slice(skip, skip + limit);
+};
+
+export const getRouting = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const routing = await loadRoutingForActor(actor, input._id);
+  await assertCanAccessRouting(actor, routing);
+
+  if (!input.get) return routing;
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+  return await correspondenceRouting.findOne({
+    filters: { _id: objectId },
+    projection: input.get,
+  });
+};
+
+export const updateRouting = async (
+  actor: CorrespondenceActor,
+  input: UpdateRoutingInput,
+): Promise<Record<string, unknown> | null> => {
+  const routing = await loadRoutingForActor(actor, input._id);
+  await assertCanAccessRouting(actor, routing, { write: true });
+
+  const updateFields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input.fields ?? {})) {
+    if (value === undefined || !ROUTING_MUTABLE_FIELDS.has(key)) continue;
+    updateFields[key] = key === "dueDate" ? toDate(value) : value;
+  }
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+  return await correspondenceRouting.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: { ...updateFields, updatedAt: new Date() },
+    },
+    projection: input.get,
+  });
+};
+
+export const removeRouting = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; hardCascade?: boolean },
+): Promise<unknown> => {
+  if (!isScopeBypass(actor.activeRole, actor.user)) throwError(FORBIDDEN);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRouting } = await loadModels();
+  return await correspondenceRouting.deleteOne({
+    filter: { _id: objectId },
+    hardCascade: input.hardCascade || false,
+  });
+};
+
+const maybeCompleteCorrespondenceFromRouting = async (
+  actor: CorrespondenceActor,
+  correspondenceId: string,
+  excludeRoutingId: string,
+): Promise<void> => {
+  const correspondenceObjectId = toObjectId(correspondenceId);
+  const excludeObjectId = toObjectId(excludeRoutingId);
+  if (!correspondenceObjectId || !excludeObjectId) return;
+
+  const { correspondence, correspondenceRouting } = await loadModels();
+  const doc = await correspondence.findOne({
+    filters: { _id: correspondenceObjectId },
+  });
+
+  if (!doc) return;
+
+  const currentStatus = String(doc.status) as CorrespondenceStatus;
+  if (
+    currentStatus === "Completed" ||
+    currentStatus === "Archived" ||
+    currentStatus === "Cancelled"
+  ) {
+    return;
+  }
+
+  const blocking = await correspondenceRouting.findOne({
+    filters: {
+      "correspondence._id": correspondenceObjectId,
+      isBlocking: true,
+      status: { $in: [...OPEN_ROUTING_STATUSES] },
+      _id: { $ne: excludeObjectId },
+    },
+    projection: { _id: 1 },
+  });
+
+  if (blocking) return;
+
+  const direction = correspondenceDirection(doc);
+  if (!canTransition(currentStatus, "Completed", direction)) return;
+
+  const now = new Date();
+  await correspondence.findOneAndUpdate({
+    filter: { _id: correspondenceObjectId },
+    update: {
+      $set: {
+        status: "Completed",
+        completedAt: now,
+        updatedAt: now,
+        lastActionAt: now,
+      },
+      $push: {
+        history: buildCorrespondenceHistoryEntry(actor, "completed", {
+          details: { source: "routing" },
+        }),
+      },
+    },
+  });
+
+  await safeNotifyStatusChanged(correspondenceId, currentStatus, "Completed");
+};
+
+const applyRoutingCompletion = async (
+  actor: CorrespondenceActor,
+  routing: Record<string, unknown>,
+  decision: "approve" | "reject",
+  comment?: string,
+): Promise<void> => {
+  const correspondenceId = routingEmbeddedId(routing.correspondence);
+  const routingId = normalizeId(routing._id);
+  if (!correspondenceId || !routingId) return;
+
+  if (decision === "approve") {
+    if (routing.isBlocking === false) return;
+
+    await maybeCompleteCorrespondenceFromRouting(
+      actor,
+      correspondenceId,
+      routingId,
+    );
+    return;
+  }
+
+  if (routing.isBlocking === false) return;
+
+  const correspondenceObjectId = toObjectId(correspondenceId);
+  if (!correspondenceObjectId) return;
+
+  const { correspondence } = await loadModels();
+  const doc = await correspondence.findOne({
+    filters: { _id: correspondenceObjectId },
+  });
+
+  if (!doc) return;
+
+  const currentStatus = String(doc.status) as CorrespondenceStatus;
+  const direction = correspondenceDirection(doc);
+  const canReject = canTransition(currentStatus, "Rejected", direction);
+  const now = new Date();
+
+  await correspondence.findOneAndUpdate({
+    filter: { _id: correspondenceObjectId },
+    update: {
+      ...(canReject
+        ? {
+          $set: {
+            status: "Rejected",
+            updatedAt: now,
+            lastActionAt: now,
+          },
+        }
+        : { $set: { updatedAt: now, lastActionAt: now } }),
+      $push: {
+        history: buildCorrespondenceHistoryEntry(actor, "routing_rejected", {
+          details: {
+            routingId,
+            ...(comment ? { comment } : {}),
+          },
+        }),
+      },
+    },
+  });
+
+  if (canReject) {
+    await safeNotifyStatusChanged(correspondenceId, currentStatus, "Rejected");
+  }
+};
+
+export const decideRouting = async (
+  actor: CorrespondenceActor,
+  input: DecideRoutingInput,
+): Promise<Record<string, unknown> | null> => {
+  const routing = await loadRoutingForActor(actor, input._id);
+  await assertCanAccessRouting(actor, routing, { decideOnly: true });
+
+  if (!isOpenRoutingStatus(routing.status)) {
+    throwError("Routing is not open for a decision");
+  }
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const now = new Date();
+  const nextStatus = input.decision === "approve" ? "done" : "rejected";
+
+  const { correspondenceRouting } = await loadModels();
+  const updated = await correspondenceRouting.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: {
+        status: nextStatus,
+        decidedAt: now,
+        ...(input.decision === "approve" ? { completedAt: now } : {}),
+        ...(input.comment !== undefined ? { comment: input.comment } : {}),
+        updatedAt: now,
+      },
+    },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  await applyRoutingCompletion(
+    actor,
+    { ...routing, ...(updated ?? {}) },
+    input.decision,
+    input.comment,
+  );
+
+  if (input.get) {
+    return await correspondenceRouting.findOne({
+      filters: { _id: objectId },
+      projection: input.get,
+    });
+  }
+
+  return updated;
+};
+
+export const completeRouting = async (
+  actor: CorrespondenceActor,
+  input: CompleteRoutingInput,
+): Promise<Record<string, unknown> | null> => {
+  const routing = await loadRoutingForActor(actor, input._id);
+  await assertCanAccessRouting(actor, routing);
+
+  if (!isOpenRoutingStatus(routing.status)) {
+    throwError("Routing is not open for completion");
+  }
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const now = new Date();
+  const { correspondenceRouting } = await loadModels();
+  const updated = await correspondenceRouting.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: {
+        status: "done",
+        completedAt: now,
+        ...(input.comment !== undefined ? { comment: input.comment } : {}),
+        updatedAt: now,
+      },
+    },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  await applyRoutingCompletion(
+    actor,
+    { ...routing, ...(updated ?? {}) },
+    "approve",
+    input.comment,
+  );
+
+  if (input.get) {
+    return await correspondenceRouting.findOne({
+      filters: { _id: objectId },
+      projection: input.get,
+    });
+  }
+
+  return updated;
+};
+
+export const markRoutingRead = async (
+  actor: CorrespondenceActor,
+  input: MarkRoutingReadInput,
+): Promise<Record<string, unknown> | null> => {
+  const routing = await loadRoutingForActor(actor, input._id);
+  const correspondenceDoc = await assertCanAccessRouting(actor, routing);
+
+  const correspondenceId = routingEmbeddedId(routing.correspondence);
+  const objectId = toObjectId(input._id);
+  if (!objectId || !correspondenceId) throwError(FORBIDDEN);
+
+  const now = new Date();
+  const currentStatus = String(routing.status);
+  const nextStatus = currentStatus === "pending"
+    ? "in_progress"
+    : currentStatus;
+
+  const { correspondenceRouting } = await loadModels();
+  await correspondenceRouting.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: {
+        readAt: now,
+        ...(nextStatus !== currentStatus ? { status: nextStatus } : {}),
+        updatedAt: now,
+      },
+    },
+  });
+
+  await markCorrespondenceRead(actor, {
+    _id: normalizeId(correspondenceDoc._id) ?? String(correspondenceId),
+  });
+
+  if (input.get) {
+    return await correspondenceRouting.findOne({
+      filters: { _id: objectId },
+      projection: input.get,
+    });
+  }
+
+  return await correspondenceRouting.findOne({ filters: { _id: objectId } });
+};
+
+export const markOverdueRoutings = async (now?: Date): Promise<number> => {
+  const threshold = now ?? new Date();
+  const { correspondenceRouting } = await loadModels();
+
+  const rows = await correspondenceRouting.aggregation({
+    pipeline: [
+      {
+        $match: {
+          status: "pending",
+          dueDate: { $ne: null, $lt: threshold },
+        },
+      },
+      { $project: { _id: 1 } },
+    ],
+  }).toArray();
+
+  let updated = 0;
+  for (const row of rows) {
+    const objectId = toObjectId(row._id);
+    if (!objectId) continue;
+
+    const result = await correspondenceRouting.findOneAndUpdate({
+      filter: { _id: objectId, status: "pending" },
+      update: { $set: { status: "overdue", updatedAt: new Date() } },
+    });
+
+    if (result) updated += 1;
+  }
+
+  return updated;
 };
