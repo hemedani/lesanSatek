@@ -20,6 +20,12 @@ import { getLinkedContextSetup } from "./getLinkedContext/mod.ts";
 import { classifySetup } from "./classify/mod.ts";
 import { suggestRoutingSetup } from "./suggestRouting/mod.ts";
 import { createDraftPurchasingRequestSetup } from "./createDraftPurchasingRequest/mod.ts";
+import { getInboxSetup } from "./getInbox/mod.ts";
+import { getOutboxSetup } from "./getOutbox/mod.ts";
+import { getThreadSetup } from "./getThread/mod.ts";
+import { getTimelineSetup } from "./getTimeline/mod.ts";
+import { getStatsSetup } from "./getStats/mod.ts";
+import { runAutomationSetup } from "./runAutomation/mod.ts";
 
 export const correspondenceSetup = () => {
   addSetup();
@@ -44,4 +50,10 @@ export const correspondenceSetup = () => {
   classifySetup();
   suggestRoutingSetup();
   createDraftPurchasingRequestSetup();
+  getInboxSetup();
+  getOutboxSetup();
+  getThreadSetup();
+  getTimelineSetup();
+  getStatsSetup();
+  runAutomationSetup();
 };

@@ -49,6 +49,7 @@ import {
   wareTypes,
 } from "@model";
 import { functionsSetup } from "./src/mod.ts";
+import { runCorrespondenceAutomation } from "./utils/correspondenceScheduler.ts";
 
 const MONGO_URI = Deno.env.get("MONGO_URI") || "mongodb://127.0.0.1:27017/";
 const MONGO_DB = Deno.env.get("MONGO_DB") || "lesanSatek";
@@ -114,6 +115,47 @@ functionsSetup();
 createInventoryIndex();
 createUserTextIndex();
 createCorrespondenceIndexes();
+
+const startCorrespondenceScheduler = (): void => {
+  if (Deno.env.get("CORRESPONDENCE_SCHEDULER") !== "true") return;
+
+  const configured = Number(
+    Deno.env.get("CORRESPONDENCE_SCHEDULER_INTERVAL_MS") ?? 300000,
+  );
+  const intervalMs = Number.isFinite(configured) && configured > 0
+    ? configured
+    : 300000;
+
+  const tick = async (): Promise<void> => {
+    try {
+      const organizations = await organization.find({
+        filters: {},
+        projection: { _id: 1 },
+      }).toArray();
+
+      for (const row of organizations) {
+        const organizationId = String(row._id ?? "");
+        if (!organizationId) continue;
+        try {
+          await runCorrespondenceAutomation({ organizationId });
+        } catch {
+          // A failing organization must not stop the sweep.
+        }
+      }
+    } catch {
+      // The scheduler is best-effort and must never crash the server.
+    }
+  };
+
+  const timer = setInterval(() => void tick(), intervalMs);
+  try {
+    Deno.unrefTimer(timer);
+  } catch {
+    // unrefTimer is optional on older runtimes.
+  }
+};
+
+startCorrespondenceScheduler();
 
 coreApp.runServer({
   port: Number(APP_PORT),

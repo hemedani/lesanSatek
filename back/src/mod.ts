@@ -40,6 +40,8 @@ import { correspondenceTemplateSetup } from "./correspondenceTemplate/mod.ts";
 import { correspondenceCategorySetup } from "./correspondenceCategory/mod.ts";
 import { correspondenceSignatureSetup } from "./correspondenceSignature/mod.ts";
 import { correspondenceLinkSetup } from "./correspondenceLink/mod.ts";
+import { correspondenceRuleSetup } from "./correspondenceRule/mod.ts";
+import { correspondenceNotificationSetup } from "./correspondenceNotification/mod.ts";
 
 export const functionsSetup = () => {
   userSetup();
@@ -83,4 +85,6 @@ export const functionsSetup = () => {
   correspondenceCategorySetup();
   correspondenceSignatureSetup();
   correspondenceLinkSetup();
+  correspondenceRuleSetup();
+  correspondenceNotificationSetup();
 };

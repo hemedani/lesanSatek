@@ -13,12 +13,20 @@ import {
   canTransition,
   type CorrespondenceStatus,
 } from "../../utils/correspondenceState.ts";
-import { evaluateCorrespondenceRules } from "../../utils/correspondenceRules.ts";
 import {
+  evaluateConditions,
+  evaluateCorrespondenceRules,
+  normalizeRuleActions,
+  normalizeRuleConditions,
+  type RuleContext,
+} from "../../utils/correspondenceRules.ts";
+import {
+  dispatchNotification,
   notifyRoutingCreated,
   notifySignatureRequested,
   notifyStatusChanged,
 } from "../../utils/correspondenceNotifications.ts";
+import { runCorrespondenceAutomation } from "../../utils/correspondenceScheduler.ts";
 import {
   type ClassificationResult,
   getCorrespondenceAIProvider,
@@ -186,6 +194,8 @@ type DbModels = {
   correspondenceSignature: DbModel;
   correspondenceRouting: DbModel;
   correspondenceLink: DbModel;
+  correspondenceRule: DbModel;
+  correspondenceNotification: DbModel;
   purchasingRequest: DbModel;
   wareModel: DbModel;
   organization: DbModel;
@@ -705,17 +715,21 @@ export const createCorrespondence = async (
   }
 
   try {
-    evaluateCorrespondenceRules({
+    const ruleCorrespondence = (created ?? {
+      ...doc,
+      _id: undefined,
+    }) as Record<string, unknown>;
+
+    await evaluateCorrespondenceRules({
       organizationId,
-      direction: input.direction,
-      type: input.type ?? "letter",
-      priority: input.priority ?? "Normal",
-      confidentiality: input.confidentiality ?? "Internal",
-      subject: input.subject,
-      summary: input.summary,
-      content: input.content,
-      senderUnitId: input.senderUnitId,
-      attachmentCount: input.attachmentIds?.length ?? 0,
+      trigger: "on_create",
+      context: {
+        correspondence: ruleCorrespondence,
+        organizationId,
+        actorUserId: normalizeId(actor.user._id) ?? undefined,
+        actorUnitId: normalizeId(input.senderUnitId) ?? undefined,
+      },
+      actor,
     });
   } catch {
     // Rules must never fail document creation.
@@ -5584,5 +5598,1178 @@ export const createDraftPurchasingRequestFromCorrespondence = async (
   return await purchasingRequest.findOne({
     filters: { _id: createdObjectId },
     ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+/* -------------------------------------------------------------------------- */
+/* Correspondence rules                                                       */
+/* -------------------------------------------------------------------------- */
+
+export type CorrespondenceRuleInput = {
+  organizationId: string;
+  name: string;
+  description?: string;
+  isActive?: boolean;
+  priority?: number;
+  trigger: string;
+  conditions?: Record<string, unknown>[];
+  actions?: Record<string, unknown>[];
+  stopOnMatch?: boolean;
+  categoryId?: string;
+  get?: Record<string, unknown>;
+};
+
+export type CorrespondenceRuleFilter = {
+  organizationId?: string;
+  trigger?: string;
+  isActive?: boolean;
+  search?: string;
+  categoryId?: string;
+  page?: number;
+  limit?: number;
+  get?: Record<string, unknown>;
+};
+
+const RULE_MUTABLE_FIELDS = new Set([
+  "name",
+  "description",
+  "isActive",
+  "priority",
+  "trigger",
+  "conditions",
+  "actions",
+  "stopOnMatch",
+]);
+
+const ruleOrganizationId = (doc: Record<string, unknown>): string | null =>
+  normalizeId((doc.organization as { _id?: unknown } | null)?._id);
+
+const assertCanManageCorrespondenceRules = (
+  actor: CorrespondenceActor,
+  organizationId: string,
+): void => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return;
+
+  if (
+    activeRole.name === "OrgHead" &&
+    activeRole.scopeType === "organization" &&
+    normalizeId(activeRole.scopeId) === organizationId &&
+    hasFeatureForActor(activeRole, user, "canManageCorrespondenceRules")
+  ) {
+    return;
+  }
+
+  throwError(FORBIDDEN);
+};
+
+const loadRuleDoc = async (
+  actor: CorrespondenceActor,
+  ruleId: string,
+): Promise<Record<string, unknown>> => {
+  const objectId = toObjectId(ruleId);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRule } = await loadModels();
+  const doc = await correspondenceRule.findOne({ filters: { _id: objectId } });
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = ruleOrganizationId(doc);
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageCorrespondenceRules(actor, organizationId);
+
+  return doc;
+};
+
+const ruleFilterConditions = (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceRuleFilter,
+): Record<string, unknown>[] => {
+  const conditions: Record<string, unknown>[] = [];
+  const organizationId = normalizeId(filter.organizationId);
+
+  if (organizationId) {
+    assertCanManageCorrespondenceRules(actor, organizationId);
+    const objectId = toObjectId(organizationId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "organization._id": objectId });
+  } else if (!isScopeBypass(actor.activeRole, actor.user)) {
+    if (actor.activeRole.name === "OrgHead") {
+      const objectId = toObjectId(actor.activeRole.scopeId);
+      conditions.push({ "organization._id": objectId ?? { $in: [] } });
+    } else {
+      throwError(FORBIDDEN);
+    }
+  }
+
+  if (filter.trigger !== undefined) {
+    conditions.push({ trigger: filter.trigger });
+  }
+  if (filter.isActive !== undefined) {
+    conditions.push({ isActive: filter.isActive });
+  }
+  if (filter.categoryId !== undefined) {
+    const objectId = toObjectId(filter.categoryId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "category._id": objectId });
+  }
+  if (filter.search) {
+    conditions.push({
+      $or: [
+        { name: { $regex: filter.search, $options: "i" } },
+        { description: { $regex: filter.search, $options: "i" } },
+      ],
+    });
+  }
+
+  return conditions;
+};
+
+export const addRule = async (
+  actor: CorrespondenceActor,
+  input: CorrespondenceRuleInput,
+): Promise<Record<string, unknown> | null> => {
+  const organizationObjectId = await assertOrganizationExists(
+    input.organizationId,
+  );
+  const organizationId = normalizeId(input.organizationId);
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageCorrespondenceRules(actor, organizationId);
+
+  const categoryId = normalizeId(input.categoryId);
+  if (categoryId) {
+    const models = await loadModels();
+    await assertRelationTargetBelongsToOrganization(
+      models.correspondenceCategory,
+      categoryId,
+      organizationId,
+    );
+  }
+
+  const relations: Record<string, unknown> = {
+    organization: {
+      _ids: organizationObjectId,
+      relatedRelations: { correspondenceRules: true },
+    },
+    createdBy: {
+      _ids: toObjectId(actor.user._id),
+      relatedRelations: { createdCorrespondenceRules: true },
+    },
+  };
+
+  if (categoryId) {
+    relations.category = {
+      _ids: toObjectId(categoryId),
+      relatedRelations: { correspondenceRules: true },
+    };
+  }
+
+  const { correspondenceRule } = await loadModels();
+  const created = await correspondenceRule.insertOne({
+    doc: stripUndefined({
+      name: input.name,
+      description: input.description,
+      isActive: input.isActive ?? true,
+      priority: input.priority ?? 100,
+      trigger: input.trigger,
+      conditions: normalizeRuleConditions(input.conditions),
+      actions: normalizeRuleActions(input.actions),
+      stopOnMatch: input.stopOnMatch ?? true,
+    }),
+    relations,
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  if (!created?._id) return created;
+
+  const createdObjectId = toObjectId(created._id);
+  if (!createdObjectId) return created;
+
+  return await correspondenceRule.findOne({
+    filters: { _id: createdObjectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const getRule = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  await loadRuleDoc(actor, input._id);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRule } = await loadModels();
+  return await correspondenceRule.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const listRules = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceRuleFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions = ruleFilterConditions(actor, filter);
+  const { correspondenceRule } = await loadModels();
+  const limit = Math.min(Math.max(1, Math.floor(filter.limit ?? 50)), 100);
+  const page = Math.max(1, Math.floor(filter.page ?? 1));
+
+  return await correspondenceRule.find({
+    filters: combineConditions(conditions),
+    sort: { priority: 1, _id: 1 },
+    skip: limit * (page - 1),
+    limit,
+    ...(filter.get ? { projection: filter.get } : {}),
+  }).toArray();
+};
+
+export const countRules = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceRuleFilter = {},
+): Promise<number> => {
+  const conditions = ruleFilterConditions(actor, filter);
+  const { correspondenceRule } = await loadModels();
+  return await correspondenceRule.countDocument({
+    filter: combineConditions(conditions),
+  });
+};
+
+export const updateRule = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    fields: Record<string, unknown>;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  await loadRuleDoc(actor, input._id);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const updateFields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input.fields ?? {})) {
+    if (value === undefined || !RULE_MUTABLE_FIELDS.has(key)) continue;
+    if (key === "conditions") {
+      updateFields.conditions = normalizeRuleConditions(value);
+    } else if (key === "actions") {
+      updateFields.actions = normalizeRuleActions(value);
+    } else if (key === "categoryId") {
+      continue;
+    } else {
+      updateFields[key] = value;
+    }
+  }
+
+  const { correspondenceRule } = await loadModels();
+  const now = new Date();
+  await correspondenceRule.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: { $set: { ...updateFields, updatedAt: now } },
+  });
+
+  return await correspondenceRule.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const removeRule = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; hardCascade?: boolean },
+): Promise<unknown> => {
+  await loadRuleDoc(actor, input._id);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRule } = await loadModels();
+  return await correspondenceRule.deleteOne({
+    filter: { _id: objectId },
+    hardCascade: input.hardCascade || false,
+  });
+};
+
+export const testRule = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    context?: Partial<RuleContext>;
+    get?: Record<string, unknown>;
+  },
+): Promise<{ matched: boolean; ruleId: string }> => {
+  const rule = await loadRuleDoc(actor, input._id);
+  const organizationId = ruleOrganizationId(rule) ?? "";
+
+  const context = {
+    organizationId,
+    correspondence: {},
+    ...input.context,
+  } as RuleContext;
+
+  return {
+    matched: evaluateConditions(
+      normalizeRuleConditions(rule.conditions),
+      context,
+    ),
+    ruleId: normalizeId(rule._id) ?? "",
+  };
+};
+
+export const activateRule = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; active?: boolean; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  await loadRuleDoc(actor, input._id);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceRule } = await loadModels();
+  await correspondenceRule.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: {
+        isActive: input.active ?? true,
+        updatedAt: new Date(),
+      },
+    },
+  });
+
+  return await correspondenceRule.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+/* -------------------------------------------------------------------------- */
+/* Correspondence notifications                                               */
+/* -------------------------------------------------------------------------- */
+
+export type CorrespondenceNotificationFilter = {
+  userId?: string;
+  unread?: boolean;
+  status?: string | string[];
+  channel?: string;
+  correspondenceId?: string;
+  page?: number;
+  limit?: number;
+  get?: Record<string, unknown>;
+};
+
+const notificationOwnerId = (doc: Record<string, unknown>): string | null =>
+  normalizeId((doc.user as { _id?: unknown } | null)?._id);
+
+const canReadNotification = (
+  actor: CorrespondenceActor,
+  doc: Record<string, unknown>,
+): boolean =>
+  isScopeBypass(actor.activeRole, actor.user) ||
+  notificationOwnerId(doc) === normalizeId(actor.user._id);
+
+const loadNotificationDoc = async (
+  actor: CorrespondenceActor,
+  notificationId: string,
+): Promise<Record<string, unknown>> => {
+  const objectId = toObjectId(notificationId);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceNotification } = await loadModels();
+  const doc = await correspondenceNotification.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc || !canReadNotification(actor, doc)) return throwError(FORBIDDEN);
+
+  return doc;
+};
+
+const notificationConditions = (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceNotificationFilter,
+): Record<string, unknown>[] => {
+  const conditions: Record<string, unknown>[] = [];
+  const userId = normalizeId(filter.userId);
+  const ownId = normalizeId(actor.user._id);
+
+  const targetUserId = isScopeBypass(actor.activeRole, actor.user) && userId
+    ? userId
+    : ownId;
+
+  if (!targetUserId) throwError(FORBIDDEN);
+
+  const userObjectId = toObjectId(targetUserId);
+  if (!userObjectId) throwError(FORBIDDEN);
+  conditions.push({ "user._id": userObjectId });
+
+  if (filter.unread === true) conditions.push({ readAt: { $exists: false } });
+  if (filter.unread === false) conditions.push({ readAt: { $exists: true } });
+
+  if (filter.status !== undefined) {
+    conditions.push({
+      status: Array.isArray(filter.status)
+        ? { $in: filter.status }
+        : filter.status,
+    });
+  }
+
+  if (filter.channel !== undefined) {
+    conditions.push({ channel: filter.channel });
+  }
+
+  if (filter.correspondenceId !== undefined) {
+    const objectId = toObjectId(filter.correspondenceId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "correspondence._id": objectId });
+  }
+
+  return conditions;
+};
+
+export const getNotification = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  await loadNotificationDoc(actor, input._id);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceNotification } = await loadModels();
+  return await correspondenceNotification.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const listNotifications = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceNotificationFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions = notificationConditions(actor, filter);
+  const limit = Math.min(Math.max(1, Math.floor(filter.limit ?? 50)), 100);
+  const page = Math.max(1, Math.floor(filter.page ?? 1));
+  const { correspondenceNotification } = await loadModels();
+
+  return await correspondenceNotification.find({
+    filters: combineConditions(conditions),
+    sort: { createdAt: -1, _id: -1 },
+    skip: limit * (page - 1),
+    limit,
+    ...(filter.get ? { projection: filter.get } : {}),
+  }).toArray();
+};
+
+export const countNotifications = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceNotificationFilter = {},
+): Promise<number> => {
+  const conditions = notificationConditions(actor, filter);
+  const { correspondenceNotification } = await loadModels();
+  return await correspondenceNotification.countDocument({
+    filter: combineConditions(conditions),
+  });
+};
+
+export const markNotificationRead = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadNotificationDoc(actor, input._id);
+  const ownerId = notificationOwnerId(doc);
+
+  if (ownerId === null || ownerId !== normalizeId(actor.user._id)) {
+    throwError(FORBIDDEN);
+  }
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceNotification } = await loadModels();
+  const now = new Date();
+  await correspondenceNotification.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: { readAt: now, status: "read", updatedAt: now },
+    },
+  });
+
+  return await correspondenceNotification.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const markAllNotificationsRead = async (
+  actor: CorrespondenceActor,
+): Promise<number> => {
+  const userObjectId = toObjectId(actor.user._id);
+  if (!userObjectId) throwError(FORBIDDEN);
+
+  const { correspondenceNotification } = await loadModels();
+  const rows = await correspondenceNotification.find({
+    filters: {
+      "user._id": userObjectId,
+      readAt: { $exists: false },
+    },
+    projection: { _id: 1 },
+  }).toArray();
+
+  let updated = 0;
+  const now = new Date();
+
+  for (const row of rows) {
+    const objectId = toObjectId(row._id);
+    if (!objectId) continue;
+
+    const result = await correspondenceNotification.findOneAndUpdate({
+      filter: { _id: objectId, readAt: { $exists: false } },
+      update: {
+        $set: { readAt: now, status: "read", updatedAt: now },
+      },
+    });
+
+    if (result) updated += 1;
+  }
+
+  return updated;
+};
+
+export const dispatchCorrespondenceNotification = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  if (!isScopeBypass(actor.activeRole, actor.user)) throwError(FORBIDDEN);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { correspondenceNotification } = await loadModels();
+  const doc = await correspondenceNotification.findOne({
+    filters: { _id: objectId },
+  });
+  if (!doc) throwError(FORBIDDEN);
+
+  await dispatchNotification(input._id);
+
+  return await correspondenceNotification.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+/* -------------------------------------------------------------------------- */
+/* Correspondence views                                                       */
+/* -------------------------------------------------------------------------- */
+
+export type CorrespondenceInboxFilter = {
+  filter?: "all" | "unread" | "overdue" | "pendingSignature" | "drafts";
+  page?: number;
+  limit?: number;
+  get?: Record<string, unknown>;
+};
+
+export type CorrespondenceOutboxFilter = {
+  status?: string | string[];
+  direction?: string;
+  type?: string;
+  priority?: string;
+  fromDate?: Date | string;
+  toDate?: Date | string;
+  page?: number;
+  limit?: number;
+  get?: Record<string, unknown>;
+};
+
+export type CorrespondencePagedResult = {
+  items: Record<string, unknown>[];
+  total: number;
+  page: number;
+  limit: number;
+};
+
+const paginationWindow = (
+  page?: number,
+  limit?: number,
+): { page: number; limit: number; skip: number } => {
+  const safeLimit = Math.min(Math.max(1, Math.floor(limit ?? 20)), 100);
+  const safePage = Math.max(1, Math.floor(page ?? 1));
+  return { page: safePage, limit: safeLimit, skip: safeLimit * (safePage - 1) };
+};
+
+const actorUserUnitIds = (actor: CorrespondenceActor): string[] =>
+  dedupe(
+    (actor.user.units ?? [])
+      .map((unit) => normalizeId(unit?._id))
+      .filter((id): id is string => id !== null),
+  );
+
+const actorRoutingCorrespondenceIds = async (
+  actor: CorrespondenceActor,
+  status?: string | string[],
+): Promise<string[]> => {
+  const userId = toObjectId(actor.user._id);
+  const unitIds = actorUserUnitIds(actor)
+    .map((id) => toObjectId(id))
+    .filter((id): id is ObjectId => id !== null);
+
+  if (!userId && unitIds.length === 0) return [];
+
+  const clauses: Record<string, unknown>[] = [];
+  if (userId) clauses.push({ "toUser._id": userId });
+  if (unitIds.length > 0) clauses.push({ "toUnit._id": { $in: unitIds } });
+
+  const filters: Record<string, unknown> = {
+    $or: clauses,
+  };
+  if (status !== undefined) {
+    filters.status = Array.isArray(status) ? { $in: status } : status;
+  }
+
+  const { correspondenceRouting } = await loadModels();
+  const rows = await correspondenceRouting.find({
+    filters,
+    projection: { correspondence: { _id: 1 } },
+  }).toArray();
+
+  return dedupe(
+    rows
+      .map((row) => relationIdOf(row, "correspondence"))
+      .filter((id): id is string => id !== null),
+  );
+};
+
+const pendingSignatureCorrespondenceIds = async (
+  actor: CorrespondenceActor,
+): Promise<string[]> => {
+  const userId = toObjectId(actor.user._id);
+  if (!userId) return [];
+
+  const { correspondenceSignature } = await loadModels();
+  const rows = await correspondenceSignature.find({
+    filters: {
+      "user._id": userId,
+      status: "pending",
+    },
+    projection: { correspondence: { _id: 1 } },
+  }).toArray();
+
+  return dedupe(
+    rows
+      .map((row) => relationIdOf(row, "correspondence"))
+      .filter((id): id is string => id !== null),
+  );
+};
+
+const applyProjection = async (
+  modelName: string,
+  rows: Record<string, unknown>[],
+  projection?: Record<string, unknown>,
+): Promise<Record<string, unknown>[]> => {
+  if (!projection || rows.length === 0) return rows;
+
+  const ids = rows
+    .map((row) => row._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+  const models = await loadModels();
+  const model = (models as Record<string, DbModel | undefined>)[modelName];
+  if (!model) return rows;
+
+  return await model.find({
+    filters: { _id: { $in: ids } },
+    projection,
+  }).toArray();
+};
+
+export const getCorrespondenceInbox = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceInboxFilter = {},
+): Promise<CorrespondencePagedResult> => {
+  const { activeRole, user } = actor;
+  const mode = filter.filter ?? "all";
+  const userId = toObjectId(user._id);
+  const unitIds = actorUserUnitIds(actor);
+  const unitObjectIds = unitIds
+    .map((id) => toObjectId(id))
+    .filter((id): id is ObjectId => id !== null);
+
+  const clauses: Record<string, unknown>[] = [];
+
+  if (mode === "drafts") {
+    if (userId) {
+      clauses.push({ "createdBy._id": userId, status: "Draft" });
+    }
+  } else {
+    if (userId) {
+      clauses.push({ "assignedTo._id": userId });
+      clauses.push({ "recipients.userId": String(user._id) });
+    }
+    if (unitObjectIds.length > 0) {
+      clauses.push({ "ownerUnit._id": { $in: unitObjectIds } });
+      clauses.push({ "recipients.unitId": { $in: unitIds } });
+    }
+
+    const routingCorrespondenceIds = await actorRoutingCorrespondenceIds(
+      actor,
+      mode === "overdue" ? "overdue" : undefined,
+    );
+    const routingObjectIds = routingCorrespondenceIds
+      .map((id) => toObjectId(id))
+      .filter((id): id is ObjectId => id !== null);
+    if (routingObjectIds.length > 0) {
+      clauses.push({ _id: { $in: routingObjectIds } });
+    }
+
+    if (mode === "pendingSignature") {
+      const signatureIds = await pendingSignatureCorrespondenceIds(actor);
+      const signatureObjectIds = signatureIds
+        .map((id) => toObjectId(id))
+        .filter((id): id is ObjectId => id !== null);
+
+      if (signatureObjectIds.length > 0) {
+        clauses.push({
+          $or: [
+            { _id: { $in: signatureObjectIds } },
+            { status: "PendingSignature" },
+          ],
+        });
+      } else {
+        clauses.push({ status: "PendingSignature" });
+      }
+    }
+  }
+
+  const conditions: Record<string, unknown>[] = [];
+
+  if (clauses.length === 0) {
+    return {
+      items: [],
+      total: 0,
+      page: Math.max(1, Math.floor(filter.page ?? 1)),
+      limit: Math.min(Math.max(1, Math.floor(filter.limit ?? 20)), 100),
+    };
+  }
+
+  conditions.push({ $or: clauses });
+
+  if (mode === "unread" && userId) {
+    conditions.push({ "readByUsers._id": { $ne: userId } });
+  }
+
+  const readMatch = await correspondenceReadMatch(activeRole, user);
+  if (readMatch !== null) conditions.push(readMatch);
+
+  const { correspondence } = await loadModels();
+  const rows = await correspondence.aggregation({
+    pipeline: [
+      { $match: combineConditions(conditions) },
+      { $sort: { createdAt: -1, _id: -1 } },
+    ],
+  }).toArray();
+
+  const visible: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    if (
+      await correspondenceConfidentialityMatch(
+        activeRole,
+        user,
+        row as CorrespondenceScopeDoc,
+      )
+    ) {
+      visible.push(row);
+    }
+  }
+
+  const window = paginationWindow(filter.page, filter.limit);
+  const pageRows = visible.slice(window.skip, window.skip + window.limit);
+
+  return {
+    items: await applyProjection("correspondence", pageRows, filter.get),
+    total: visible.length,
+    page: window.page,
+    limit: window.limit,
+  };
+};
+
+export const getCorrespondenceOutbox = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceOutboxFilter = {},
+): Promise<CorrespondencePagedResult> => {
+  const { activeRole, user } = actor;
+  const userId = toObjectId(user._id);
+  const unitObjectIds = actorUserUnitIds(actor)
+    .map((id) => toObjectId(id))
+    .filter((id): id is ObjectId => id !== null);
+
+  const clauses: Record<string, unknown>[] = [];
+  if (userId) clauses.push({ "createdBy._id": userId });
+  if (unitObjectIds.length > 0) {
+    clauses.push({ "senderUnit._id": { $in: unitObjectIds } });
+  }
+
+  if (clauses.length === 0) {
+    return {
+      items: [],
+      total: 0,
+      page: Math.max(1, Math.floor(filter.page ?? 1)),
+      limit: Math.min(Math.max(1, Math.floor(filter.limit ?? 20)), 100),
+    };
+  }
+
+  const conditions: Record<string, unknown>[] = [{ $or: clauses }];
+
+  if (filter.status !== undefined) {
+    conditions.push({
+      status: Array.isArray(filter.status)
+        ? { $in: filter.status }
+        : filter.status,
+    });
+  }
+  for (
+    const field of ["direction", "type", "priority"] as const
+  ) {
+    const value = filter[field];
+    if (value) conditions.push({ [field]: value });
+  }
+
+  const fromDate = toDate(filter.fromDate);
+  const toDateValue = toDate(filter.toDate);
+  if (fromDate || toDateValue) {
+    conditions.push({
+      createdAt: {
+        ...(fromDate ? { $gte: fromDate } : {}),
+        ...(toDateValue ? { $lte: toDateValue } : {}),
+      },
+    });
+  }
+
+  const { correspondence } = await loadModels();
+  const rows = await correspondence.aggregation({
+    pipeline: [
+      { $match: combineConditions(conditions) },
+      { $sort: { createdAt: -1, _id: -1 } },
+    ],
+  }).toArray();
+
+  const visible: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    if (
+      await correspondenceConfidentialityMatch(
+        activeRole,
+        user,
+        row as CorrespondenceScopeDoc,
+      )
+    ) {
+      visible.push(row);
+    }
+  }
+
+  const window = paginationWindow(filter.page, filter.limit);
+  const pageRows = visible.slice(window.skip, window.skip + window.limit);
+
+  return {
+    items: await applyProjection("correspondence", pageRows, filter.get),
+    total: visible.length,
+    page: window.page,
+    limit: window.limit,
+  };
+};
+
+export const getCorrespondenceThread = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id?: string;
+    threadKey?: string;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown>[]> => {
+  let root: Record<string, unknown>;
+
+  if (input._id) {
+    root = await loadCorrespondenceForActor(actor, input._id);
+  } else if (input.threadKey) {
+    const { correspondence } = await loadModels();
+    const readMatch = await correspondenceReadMatch(
+      actor.activeRole,
+      actor.user,
+    );
+    const conditions: Record<string, unknown>[] = [
+      { threadKey: input.threadKey },
+    ];
+    if (readMatch !== null) conditions.push(readMatch);
+
+    const found = await correspondence.findOne({
+      filters: combineConditions(conditions),
+    });
+    if (!found?._id) return throwError(FORBIDDEN);
+
+    root = await loadCorrespondenceForActor(actor, String(found._id));
+  } else {
+    return throwError("A correspondence id or thread key is required");
+  }
+
+  const rootObjectId = toObjectId(root._id);
+  if (!rootObjectId) throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  const threadKey = normalizeId(root.threadKey);
+
+  const rows = threadKey
+    ? await correspondence.find({
+      filters: { threadKey },
+    }).toArray()
+    : await correspondence.find({
+      filters: {
+        $or: [
+          { _id: rootObjectId },
+          { "replyTo._id": rootObjectId },
+        ],
+      },
+    }).toArray();
+
+  const ordered = rows.sort((left, right) => {
+    const leftTime = new Date(String(left.createdAt ?? 0)).getTime();
+    const rightTime = new Date(String(right.createdAt ?? 0)).getTime();
+    if (leftTime !== rightTime) return leftTime - rightTime;
+    return String(left._id).localeCompare(String(right._id));
+  });
+
+  return await applyProjection("correspondence", ordered, input.get);
+};
+
+export const getCorrespondenceTimeline = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown>> => {
+  const correspondenceDoc = await loadCorrespondenceForActor(
+    actor,
+    input._id,
+    input.get,
+  );
+  const correspondenceId = normalizeId(correspondenceDoc._id);
+  if (!correspondenceId) throwError(FORBIDDEN);
+
+  const routings = await listRoutings(actor, {
+    correspondenceId: correspondenceId ?? undefined,
+    limit: 100,
+  });
+  const signatures = await listSignatures(actor, {
+    correspondenceId: correspondenceId ?? undefined,
+    limit: 100,
+  });
+  const links = await listCorrespondenceLinks(actor, {
+    correspondenceId: correspondenceId ?? undefined,
+    limit: 100,
+  });
+
+  const objectId = toObjectId(correspondenceId);
+  const { correspondenceNotification } = await loadModels();
+  const notificationFilters: Record<string, unknown> = {
+    "correspondence._id": objectId,
+  };
+  if (!isScopeBypass(actor.activeRole, actor.user)) {
+    const userId = toObjectId(actor.user._id);
+    notificationFilters["user._id"] = userId ?? { $in: [] };
+  }
+
+  const notifications = objectId
+    ? await correspondenceNotification.find({
+      filters: notificationFilters,
+      sort: { createdAt: -1, _id: -1 },
+      limit: 100,
+    }).toArray()
+    : [];
+
+  return {
+    correspondence: correspondenceDoc,
+    history: Array.isArray(correspondenceDoc.history)
+      ? correspondenceDoc.history
+      : [],
+    routings,
+    signatures,
+    links,
+    notifications,
+  };
+};
+
+const assertCanViewCorrespondenceStats = (
+  actor: CorrespondenceActor,
+  organizationId: string,
+): void => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return;
+
+  if (
+    activeRole.name === "OrgHead" &&
+    activeRole.scopeType === "organization" &&
+    normalizeId(activeRole.scopeId) === organizationId &&
+    hasFeatureForActor(activeRole, user, "canViewCorrespondenceReports")
+  ) {
+    return;
+  }
+
+  if (
+    activeRole.name === "UnitHead" &&
+    activeRole.scopeType === "unit" &&
+    hasFeatureForActor(activeRole, user, "canViewCorrespondenceReports")
+  ) {
+    return;
+  }
+
+  throwError(FORBIDDEN);
+};
+
+const incrementCount = (
+  bucket: Record<string, number>,
+  key: unknown,
+): void => {
+  const name = String(key ?? "");
+  bucket[name] = (bucket[name] ?? 0) + 1;
+};
+
+export const getCorrespondenceStats = async (
+  actor: CorrespondenceActor,
+  input: {
+    organizationId: string;
+    fromDate?: Date | string;
+    toDate?: Date | string;
+  },
+): Promise<{
+  total: number;
+  byStatus: Record<string, number>;
+  byDirection: Record<string, number>;
+  byType: Record<string, number>;
+  byPriority: Record<string, number>;
+  byConfidentiality: Record<string, number>;
+  overdue: number;
+  averageResolutionHours: number;
+}> => {
+  const { activeRole, user } = actor;
+  const organizationId = normalizeId(input.organizationId);
+  const organizationObjectId = toObjectId(organizationId);
+  if (!organizationId || !organizationObjectId) return throwError(FORBIDDEN);
+
+  assertCanViewCorrespondenceStats(actor, organizationId);
+
+  const conditions: Record<string, unknown>[] = [
+    { "organization._id": organizationObjectId },
+  ];
+
+  const readMatch = await correspondenceReadMatch(activeRole, user);
+  if (readMatch !== null) conditions.push(readMatch);
+
+  const fromDate = toDate(input.fromDate);
+  const toDateValue = toDate(input.toDate);
+  if (fromDate || toDateValue) {
+    conditions.push({
+      createdAt: {
+        ...(fromDate ? { $gte: fromDate } : {}),
+        ...(toDateValue ? { $lte: toDateValue } : {}),
+      },
+    });
+  }
+
+  const { correspondence, correspondenceRouting } = await loadModels();
+  const rows = await correspondence.aggregation({
+    pipeline: [{ $match: combineConditions(conditions) }],
+  }).toArray();
+
+  const visible: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    if (
+      await correspondenceConfidentialityMatch(
+        activeRole,
+        user,
+        row as CorrespondenceScopeDoc,
+      )
+    ) {
+      visible.push(row);
+    }
+  }
+
+  const byStatus: Record<string, number> = {};
+  const byDirection: Record<string, number> = {};
+  const byType: Record<string, number> = {};
+  const byPriority: Record<string, number> = {};
+  const byConfidentiality: Record<string, number> = {};
+
+  let resolutionTotal = 0;
+  let resolutionCount = 0;
+
+  for (const row of visible) {
+    incrementCount(byStatus, row.status);
+    incrementCount(byDirection, row.direction);
+    incrementCount(byType, row.type);
+    incrementCount(byPriority, row.priority);
+    incrementCount(byConfidentiality, row.confidentiality);
+
+    const started = toDate(row.registeredAt) ?? toDate(row.createdAt);
+    const finished = toDate(row.completedAt) ?? toDate(row.archivedAt);
+
+    if (started && finished) {
+      resolutionTotal += finished.getTime() - started.getTime();
+      resolutionCount += 1;
+    }
+  }
+
+  const ids = visible
+    .map((row) => row._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+
+  let overdue = 0;
+  if (ids.length > 0) {
+    overdue = await correspondenceRouting.countDocument({
+      filter: {
+        "correspondence._id": { $in: ids },
+        status: "overdue",
+      },
+    });
+  }
+
+  return {
+    total: visible.length,
+    byStatus,
+    byDirection,
+    byType,
+    byPriority,
+    byConfidentiality,
+    overdue,
+    averageResolutionHours: resolutionCount === 0
+      ? 0
+      : Math.round((resolutionTotal / resolutionCount / 3600000) * 100) / 100,
+  };
+};
+
+export const runCorrespondenceAutomationForActor = async (
+  actor: CorrespondenceActor,
+  input: {
+    organizationId: string;
+    dueSoonDays?: number;
+    now?: Date;
+  },
+): Promise<Awaited<ReturnType<typeof runCorrespondenceAutomation>>> => {
+  const organizationId = normalizeId(input.organizationId);
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  if (!isScopeBypass(actor.activeRole, actor.user)) {
+    if (
+      actor.activeRole.name !== "OrgHead" ||
+      actor.activeRole.scopeType !== "organization" ||
+      normalizeId(actor.activeRole.scopeId) !== organizationId
+    ) {
+      throwError(FORBIDDEN);
+    }
+  }
+
+  return await runCorrespondenceAutomation({
+    organizationId,
+    dueSoonDays: input.dueSoonDays,
+    now: input.now,
   });
 };
