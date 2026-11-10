@@ -43,12 +43,14 @@ const {
   user,
   organization,
   unit,
+  correspondence,
   correspondenceRouting,
   correspondenceNotification,
 } = mod;
 
 const {
   addRouting,
+  addRule,
   addSignature,
   assignCorrespondence,
   countNotifications,
@@ -60,16 +62,20 @@ const {
   getCorrespondenceThread,
   getCorrespondenceTimeline,
   getNotification,
+  linkEntity,
   listNotifications,
   markAllNotificationsRead,
   markCorrespondenceRead,
   markNotificationRead,
   registerCorrespondence,
+  runCorrespondenceAutomationForActor,
+  updateCorrespondence,
 } = await import("../../src/correspondence/service.ts");
 
 const {
   createCorrespondenceNotification,
   dispatchNotification,
+  notificationAdapters,
   notifyRoutingCreated,
   notifySignatureRequested,
   notifyStatusChanged,
@@ -251,9 +257,36 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
   const unitHead = await createUnit(organizationA, "Head", idOf(headDoc));
   const unitB = await createUnit(organizationB, "B", idOf(managerDoc));
 
+  const filterDoc = await createUser({
+    label: "filter",
+    role: employeeRole,
+    unitIds: [unitA],
+    organizationIds: [organizationA],
+  });
+  const unitHeadRole: ActiveRole = {
+    roleId: crypto.randomUUID(),
+    name: "UnitHead",
+    scopeType: "unit",
+    scopeId: unitA,
+  };
+  const unitHeadDoc = await createUser({
+    label: "unithead",
+    role: unitHeadRole,
+    features: ["canViewCorrespondenceReports"],
+    unitIds: [unitA],
+    organizationIds: [organizationA],
+  });
+
   const managerActor = actor(managerDoc, managerRole);
   const authorActor = actor(authorDoc, employeeRole, [unitA], [organizationA]);
   const targetActor = actor(targetDoc, employeeRole, [unitA], [organizationA]);
+  const filterActor = actor(filterDoc, employeeRole, [unitA], [organizationA]);
+  const unitHeadActor = actor(
+    unitHeadDoc,
+    unitHeadRole,
+    [unitA],
+    [organizationA],
+  );
   const outsiderActor = actor(
     outsiderDoc,
     employeeRole,
@@ -335,7 +368,7 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
         dedupeKey: `sms-${RUN_ID}`,
       });
 
-      assertEquals([inApp, email, sms], [1, 1, 1]);
+      assertEquals([inApp, email, sms], [1, 2, 2]);
 
       const rows = await correspondenceNotification.find({
         filters: {
@@ -344,11 +377,21 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
         },
       }).toArray();
 
-      assertEquals(rows.length, 3);
-      for (const row of rows) {
-        assertEquals(row.status, "sent");
-        assert(row.sentAt);
+      const byTitle = (title: string) =>
+        rows.filter((row) => row.title === title);
+      for (const title of ["In app", "Email", "SMS"]) {
+        const titleRows = byTitle(title);
+        assert(
+          titleRows.some((row) => row.channel === "in_app"),
+          `${title} must always create an in-app row`,
+        );
+        for (const row of titleRows) {
+          assertEquals(row.status, "sent");
+          assert(row.sentAt);
+        }
       }
+      assert(byTitle("Email").some((row) => row.channel === "email"));
+      assert(byTitle("SMS").some((row) => row.channel === "sms"));
     });
 
     await t.step(
@@ -451,9 +494,13 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
         assertEquals(marked?.status, "read");
 
         const unread = await countNotifications(targetActor, { unread: true });
-        assert(unread >= 0);
+        assert(unread > 0, "target should have unread notifications");
         const markedAll = await markAllNotificationsRead(targetActor);
-        assert(markedAll >= 0);
+        assertEquals(markedAll, unread);
+        assertEquals(
+          await countNotifications(targetActor, { unread: true }),
+          0,
+        );
 
         await assertRejects(
           async () =>
@@ -469,6 +516,307 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
           filters: { _id: new ObjectId(idOf(row)) },
         });
         assertEquals(dispatched?.status, "sent");
+      },
+    );
+
+    await t.step("adapter failures mark external rows failed", async () => {
+      const originalSms = notificationAdapters.sms;
+      notificationAdapters.sms = {
+        send: () => Promise.reject(new Error("sms adapter unavailable")),
+      };
+
+      try {
+        const created = await createCorrespondenceNotification({
+          userIds: [idOf(targetDoc)],
+          title: "Adapter failure",
+          body: "Body",
+          channel: "sms",
+          dedupeKey: `adapter-failure-${RUN_ID}`,
+        });
+        assertEquals(created, 2);
+
+        const rows = await correspondenceNotification.find({
+          filters: {
+            "user._id": new ObjectId(idOf(targetDoc)),
+            title: "Adapter failure",
+          },
+        }).toArray();
+
+        const inApp = rows.find((row) => row.channel === "in_app");
+        const sms = rows.find((row) => row.channel === "sms");
+        assert(inApp);
+        assert(sms);
+        assertEquals(inApp?.status, "sent");
+        assertEquals(sms?.status, "failed");
+        assert(String(sms?.error).includes("sms adapter unavailable"));
+      } finally {
+        notificationAdapters.sms = originalSms;
+      }
+    });
+
+    await t.step(
+      "Secret notifications exclude unit heads and non-participants",
+      async () => {
+        const secret = await createDraft("Secret notification", {
+          confidentiality: "Secret",
+        });
+
+        const viaUnit = await createCorrespondenceNotification({
+          unitIds: [unitHead],
+          correspondenceId: idOf(secret),
+          title: "Secret unit notification",
+          body: "Body",
+          dedupeKey: `secret-unit-${RUN_ID}`,
+        });
+        assertEquals(viaUnit, 0);
+
+        const viaNonParticipant = await createCorrespondenceNotification({
+          userIds: [idOf(headDoc)],
+          correspondenceId: idOf(secret),
+          title: "Secret head notification",
+          body: "Body",
+          dedupeKey: `secret-head-${RUN_ID}`,
+        });
+        assertEquals(viaNonParticipant, 0);
+
+        const viaParticipant = await createCorrespondenceNotification({
+          userIds: [idOf(authorDoc)],
+          correspondenceId: idOf(secret),
+          title: "Secret participant notification",
+          body: "Body",
+          dedupeKey: `secret-author-${RUN_ID}`,
+        });
+        assertEquals(viaParticipant, 1);
+      },
+    );
+
+    await t.step(
+      "cross-organization notification recipients are rejected",
+      async () => {
+        const draft = await createDraft("Cross org notification");
+
+        const onlyOutsider = await createCorrespondenceNotification({
+          userIds: [idOf(outsiderDoc)],
+          correspondenceId: idOf(draft),
+          title: "Cross org only",
+          body: "Body",
+          dedupeKey: `cross-org-only-${RUN_ID}`,
+        });
+        assertEquals(onlyOutsider, 0);
+
+        const mixed = await createCorrespondenceNotification({
+          userIds: [idOf(outsiderDoc), idOf(targetDoc)],
+          correspondenceId: idOf(draft),
+          title: "Cross org mixed",
+          body: "Body",
+          dedupeKey: `cross-org-mixed-${RUN_ID}`,
+        });
+        assertEquals(mixed, 1);
+
+        const outsiderRows = await correspondenceNotification.find({
+          filters: {
+            "user._id": new ObjectId(idOf(outsiderDoc)),
+            title: "Cross org mixed",
+          },
+        }).toArray();
+        assertEquals(outsiderRows.length, 0);
+      },
+    );
+
+    await t.step(
+      "inaccessible embedded correspondence is sanitized on read",
+      async () => {
+        const draft = await createDraft("Sanitized correspondence");
+        const inserted = await correspondenceNotification.insertOne({
+          doc: {
+            channel: "in_app",
+            status: "sent",
+            title: "Sensitive title",
+            body: "Sensitive body",
+            dedupeKey: `sanitize-${RUN_ID}:${idOf(outsiderDoc)}`,
+            sentAt: new Date(),
+          },
+          relations: {
+            user: {
+              _ids: new ObjectId(idOf(outsiderDoc)),
+              relatedRelations: { correspondenceNotifications: true },
+            },
+            correspondence: {
+              _ids: new ObjectId(idOf(draft)),
+              relatedRelations: { notifications: true },
+            },
+          },
+        });
+        assert(inserted?._id);
+
+        const got = await getNotification(outsiderActor, {
+          _id: idOf(inserted),
+        });
+        assert(got);
+        assertEquals(got?.correspondence, undefined);
+        assertEquals(got?.title, "Correspondence notification");
+        assertEquals(got?.body, "This notification is no longer available.");
+
+        const listed = await listNotifications(outsiderActor, { limit: 500 });
+        const listedRow = listed.find((row) => idOf(row) === idOf(inserted));
+        assert(listedRow);
+        assertEquals(listedRow?.correspondence, undefined);
+        assertEquals(listedRow?.title, "Correspondence notification");
+      },
+    );
+
+    await t.step(
+      "Secret correspondence never reaches external adapters",
+      async () => {
+        const secret = await createDraft("Secret external", {
+          confidentiality: "Secret",
+        });
+        const originalEmail = notificationAdapters.email;
+        let adapterCalls = 0;
+        notificationAdapters.email = {
+          send: () => {
+            adapterCalls += 1;
+            return Promise.resolve();
+          },
+        };
+
+        try {
+          const created = await createCorrespondenceNotification({
+            userIds: [idOf(authorDoc)],
+            correspondenceId: idOf(secret),
+            title: "Secret email",
+            body: "Body",
+            channel: "email",
+            dedupeKey: `secret-email-${RUN_ID}`,
+          });
+          assertEquals(created, 2);
+
+          const rows = await correspondenceNotification.find({
+            filters: {
+              "user._id": new ObjectId(idOf(authorDoc)),
+              title: "Secret email",
+            },
+          }).toArray();
+          const inApp = rows.find((row) => row.channel === "in_app");
+          const email = rows.find((row) => row.channel === "email");
+          assertEquals(inApp?.status, "sent");
+          assertEquals(email?.status, "failed");
+          assert(email?.error);
+          assertEquals(adapterCalls, 0);
+        } finally {
+          notificationAdapters.email = originalEmail;
+        }
+      },
+    );
+
+    await t.step(
+      "scheduled rules run and count their notifications",
+      async () => {
+        const rule = await addRule(managerActor, {
+          organizationId: organizationA,
+          name: "Scheduled notify rule",
+          trigger: "scheduled",
+          conditions: [{
+            field: "subject",
+            operator: "contains",
+            value: "Scheduler rule",
+          }],
+          actions: [{
+            type: "notify",
+            params: {
+              userIds: [idOf(targetDoc)],
+              title: "Scheduled rule notice",
+              dedupeKey: `scheduler-rule-${RUN_ID}`,
+            },
+          }],
+        });
+        assert(rule?._id);
+
+        const draft = await createDraft("Scheduler rule candidate");
+        await registerCorrespondence(authorActor, { _id: idOf(draft) });
+
+        const result = await runCorrespondenceAutomation({
+          organizationId: organizationA,
+          now: new Date("2026-06-03T00:00:00.000Z"),
+          dueSoonDays: 3,
+        });
+
+        assert(result.scheduledRules >= 1);
+        assert(result.notificationsCreated >= 1);
+
+        const rows = await correspondenceNotification.find({
+          filters: {
+            "correspondence._id": new ObjectId(idOf(draft)),
+            "user._id": new ObjectId(idOf(targetDoc)),
+            title: "Scheduled rule notice",
+          },
+        }).toArray();
+        assertEquals(rows.length, 1);
+        assertEquals(
+          String((rows[0].payload as Doc)?.ruleId),
+          idOf(rule),
+        );
+        assertEquals(rows[0].status, "sent");
+      },
+    );
+
+    await t.step(
+      "inbox overdue and pending signature are intersections",
+      async () => {
+        const overdueDraft = await createDraft("Filter overdue");
+        const signatureDraft = await createDraft("Filter signature");
+        const unrelatedDraft = await createDraft("Filter unrelated");
+
+        for (const doc of [overdueDraft, signatureDraft]) {
+          await assignCorrespondence(authorActor, {
+            _id: idOf(doc),
+            assignedToId: idOf(filterDoc),
+          });
+          await registerCorrespondence(authorActor, { _id: idOf(doc) });
+        }
+
+        const overdueRouting = await addRouting(authorActor, {
+          _id: idOf(overdueDraft),
+          routing: {
+            toUnitId: unitA,
+            toUserId: idOf(filterDoc),
+            action: "approve",
+            dueDate: new Date("2026-01-01T00:00:00.000Z"),
+            isBlocking: true,
+          },
+        });
+        await correspondenceRouting.findOneAndUpdate({
+          filter: { _id: new ObjectId(idOf(overdueRouting)) },
+          update: { $set: { status: "overdue" } },
+        });
+
+        await addSignature(managerActor, {
+          correspondenceId: idOf(signatureDraft),
+          userId: idOf(filterDoc),
+        });
+
+        await correspondence.findOneAndUpdate({
+          filter: { _id: new ObjectId(idOf(unrelatedDraft)) },
+          update: { $set: { status: "PendingSignature" } },
+        });
+
+        const overdueInbox = await getCorrespondenceInbox(filterActor, {
+          filter: "overdue",
+          limit: 100,
+        });
+        assertEquals(
+          overdueInbox.items.map((row) => idOf(row)),
+          [idOf(overdueDraft)],
+        );
+
+        const signatureInbox = await getCorrespondenceInbox(filterActor, {
+          filter: "pendingSignature",
+          limit: 100,
+        });
+        assertEquals(
+          signatureInbox.items.map((row) => idOf(row)),
+          [idOf(signatureDraft)],
+        );
       },
     );
 
@@ -593,6 +941,12 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
         });
         assert(outbox.items.some((row) => String(row._id) === idOf(draft)));
 
+        const threadKey = `view-thread-${RUN_ID}`;
+        await updateCorrespondence(authorActor, {
+          _id: idOf(draft),
+          threadKey,
+        });
+
         const reply = await createCorrespondence(authorActor, {
           organizationId: organizationA,
           direction: "outgoing",
@@ -602,25 +956,78 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
           ownerUnitId: unitA,
           replyToId: idOf(draft),
         });
-        const thread = await getCorrespondenceThread(managerActor, {
+        await updateCorrespondence(authorActor, {
+          _id: idOf(reply),
+          threadKey,
+        });
+
+        const secretReply = await createCorrespondence(managerActor, {
+          organizationId: organizationA,
+          direction: "outgoing",
+          subject: "View secret reply",
+          content: "Secret reply",
+          confidentiality: "Secret",
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+          replyToId: idOf(draft),
+        });
+        await updateCorrespondence(managerActor, {
+          _id: idOf(secretReply),
+          threadKey,
+        });
+
+        const foreign = await createCorrespondence(managerActor, {
+          organizationId: organizationB,
+          direction: "internal",
+          subject: "Foreign thread row",
+          content: "Foreign",
+          senderUnitId: unitB,
+          ownerUnitId: unitB,
+        });
+        await updateCorrespondence(managerActor, {
+          _id: idOf(foreign),
+          threadKey,
+        });
+
+        const thread = await getCorrespondenceThread(authorActor, {
           _id: idOf(draft),
+          get: { _id: 1, subject: 1 },
         });
         assertEquals(
           thread.map((row) => String(row._id)),
           [idOf(draft), idOf(reply)],
         );
+        assert(!thread.some((row) => String(row._id) === idOf(secretReply)));
+        assert(!thread.some((row) => String(row._id) === idOf(foreign)));
 
-        const timeline = await getCorrespondenceTimeline(managerActor, {
+        const byThreadKey = await getCorrespondenceThread(authorActor, {
+          threadKey,
+          get: { _id: 1, subject: 1 },
+        });
+        assertEquals(
+          byThreadKey.map((row) => String(row._id)),
+          [idOf(draft), idOf(reply)],
+        );
+
+        await linkEntity(managerActor, {
           _id: idOf(draft),
+          entityType: "unit",
+          entityId: unitB,
+        });
+
+        const timeline = await getCorrespondenceTimeline(authorActor, {
+          _id: idOf(draft),
+          get: { _id: 1, subject: 1 },
         });
         assertEquals(
           String((timeline.correspondence as Doc)?._id),
           idOf(draft),
         );
-        assert(Array.isArray(timeline.history));
+        assertEquals((timeline.history as Doc[]).length >= 1, true);
         assert(Array.isArray(timeline.routings));
         assert(Array.isArray(timeline.signatures));
-        assert(Array.isArray(timeline.links));
+        assertEquals((timeline.links as Doc[]).length, 1);
+        assertEquals((timeline.links as Doc[])[0].snapshot, undefined);
         assert(Array.isArray(timeline.notifications));
 
         const stats = await getCorrespondenceStats(managerActor, {
@@ -628,6 +1035,11 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
         });
         assert(Number(stats.total) >= 1);
         assert(stats.byStatus && typeof stats.byStatus === "object");
+
+        const unitHeadStats = await getCorrespondenceStats(unitHeadActor, {
+          organizationId: organizationA,
+        });
+        assert(Number(unitHeadStats.total) >= 1);
 
         const scopedInbox = await getCorrespondenceInbox(outsiderActor, {
           limit: 100,
@@ -637,6 +1049,33 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
         await assertRejects(
           async () =>
             await getCorrespondenceStats(targetActor, {
+              organizationId: organizationA,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await getCorrespondenceStats(unitHeadActor, {
+              organizationId: organizationB,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await runCorrespondenceAutomationForActor(targetActor, {
+              organizationId: organizationA,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await runCorrespondenceAutomationForActor(unitHeadActor, {
               organizationId: organizationA,
             }),
           Error,

@@ -247,7 +247,8 @@ Deno.test("evaluateConditions supports every operator and missing fields", () =>
       content: "Please deliver the requested kits",
       summary: "lab kits",
       keywords: ["kit", "urgent"],
-      sender: { userId: "u-1" },
+      sender: { kind: "internal", userId: "u-1" },
+      createdBy: { first_name: "Ali", last_name: "Rezaei" },
       senderUnit: { _id: "unit-1" },
       attachments: [{ _id: "f-1" }, { _id: "f-2" }],
       amount: 1200,
@@ -276,6 +277,11 @@ Deno.test("evaluateConditions supports every operator and missing fields", () =>
   assertEquals(check("event", "exists", "yes"), true);
   assertEquals(check("subject", "regex", "lab\\s+kits"), true);
   assertEquals(check("keyword", "equals", "urgent"), true);
+  assertEquals(check("keyword", "starts_with", "ur"), true);
+  assertEquals(check("keyword", "starts_with", "it"), false);
+  assertEquals(check("keyword", "ends_with", "ent"), true);
+  assertEquals(check("keyword", "ends_with", "ur"), false);
+  assertEquals(check("senderName", "equals", "Ali Rezaei"), true);
   assertEquals(check("relatedEntityType", "equals", "purchasingRequest"), true);
   assertEquals(check("relatedEntityId", "equals", "pr-1"), true);
   assertEquals(check("senderUnitId", "equals", "unit-1"), true);
@@ -502,6 +508,56 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
       );
     });
 
+    await t.step(
+      "lower-priority rules still match when not stopped",
+      async () => {
+        const highRule = await addRule(managerActor, {
+          organizationId: organizationA,
+          name: "Lower priority high",
+          trigger: "on_create",
+          priority: 5,
+          conditions: [{
+            field: "subject",
+            operator: "contains",
+            value: "lower priority match",
+          }],
+          actions: [{
+            type: "set_priority",
+            params: { priority: "High" },
+          }],
+          stopOnMatch: false,
+        });
+        const lowRule = await addRule(managerActor, {
+          organizationId: organizationA,
+          name: "Lower priority low",
+          trigger: "on_create",
+          priority: 50,
+          conditions: [{
+            field: "subject",
+            operator: "contains",
+            value: "lower priority match",
+          }],
+          actions: [{
+            type: "set_priority",
+            params: { priority: "Low" },
+          }],
+          stopOnMatch: false,
+        });
+
+        const draft = await createDraft("lower priority match");
+        const result = await run(draft, "on_create");
+
+        assertEquals(result.errors, []);
+        assert(result.matchedRuleIds.includes(idOf(highRule)));
+        assert(result.matchedRuleIds.includes(idOf(lowRule)));
+
+        const reloaded = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(draft)) },
+        });
+        assertEquals(reloaded?.priority, "Low");
+      },
+    );
+
     await t.step("failed action does not stop later rules", async () => {
       const failingRule = await addRule(managerActor, {
         organizationId: organizationA,
@@ -543,6 +599,78 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
       });
       assertEquals(reloaded?.priority, "High");
     });
+
+    await t.step("add_tag rejects unknown tags", async () => {
+      const rule = await addRule(managerActor, {
+        organizationId: organizationA,
+        name: "Invalid tag rule",
+        trigger: "on_status_change",
+        conditions: [{
+          field: "subject",
+          operator: "contains",
+          value: "invalid tag",
+        }],
+        actions: [{
+          type: "add_tag",
+          params: { tagId: new ObjectId().toString() },
+        }],
+      });
+
+      const draft = await createDraft("invalid tag subject");
+      const result = await run(draft, "on_status_change");
+
+      assert(result.errors.length > 0);
+      assert(result.matchedRuleIds.includes(idOf(rule)));
+
+      const reloaded = await correspondence.findOne({
+        filters: { _id: new ObjectId(idOf(draft)) },
+        projection: { tags: { _id: 1 } },
+      });
+      assertEquals(((reloaded?.tags as Doc[]) ?? []).length, 0);
+    });
+
+    await t.step(
+      "Secret rule notifications only reach participants",
+      async () => {
+        const rule = await addRule(managerActor, {
+          organizationId: organizationA,
+          name: "Secret notify rule",
+          trigger: "on_status_change",
+          conditions: [{
+            field: "subject",
+            operator: "contains",
+            value: "secret notify",
+          }],
+          actions: [{
+            type: "notify",
+            params: {
+              userIds: [idOf(assigneeDoc), idOf(authorDoc)],
+              title: "Secret rule notice",
+            },
+          }],
+        });
+
+        const draft = await createDraft("secret notify subject", {
+          confidentiality: "Secret",
+        });
+        const result = await run(draft, "on_status_change");
+
+        assertEquals(result.errors, []);
+        assert(result.matchedRuleIds.includes(idOf(rule)));
+
+        const notifications = await correspondenceNotification.find({
+          filters: {
+            "correspondence._id": new ObjectId(idOf(draft)),
+            title: "Secret rule notice",
+          },
+        }).toArray();
+        assertEquals(notifications.length, 1);
+        assertEquals(
+          String((notifications[0].user as Doc)?._id),
+          idOf(authorDoc),
+        );
+      },
+    );
 
     await t.step(
       "applies assignment, category, tags, links, and notifications",
@@ -631,6 +759,7 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
     await t.step(
       "creates approvals, signatures, auto replies, and archives",
       async () => {
+        const approvalDueDate = new Date("2026-07-01T00:00:00.000Z");
         const rule = await addRule(managerActor, {
           organizationId: organizationA,
           name: "Flow action rule",
@@ -643,7 +772,11 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
           actions: [
             {
               type: "request_approval",
-              params: { unitId: unitA2, userId: idOf(assigneeDoc) },
+              params: {
+                unitId: unitA2,
+                userId: idOf(assigneeDoc),
+                dueDate: approvalDueDate,
+              },
             },
             {
               type: "request_signature",
@@ -655,6 +788,33 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
         });
 
         const draft = await createDraft("flow subject", { registerNow: true });
+        await correspondenceRouting.insertOne({
+          doc: {
+            action: "cc",
+            status: "done",
+            sequence: 1,
+            isBlocking: false,
+          },
+          relations: {
+            correspondence: {
+              _ids: new ObjectId(idOf(draft)),
+              relatedRelations: { routings: true },
+            },
+            fromUnit: {
+              _ids: new ObjectId(unitA),
+              relatedRelations: { outgoingRoutings: true },
+            },
+            fromUser: {
+              _ids: new ObjectId(idOf(authorDoc)),
+              relatedRelations: { sentRoutings: true },
+            },
+            toUnit: {
+              _ids: new ObjectId(unitA),
+              relatedRelations: { incomingRoutings: true },
+            },
+          },
+        });
+
         const result = await run(draft, "scheduled");
 
         assertEquals(result.errors, []);
@@ -662,11 +822,20 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
 
         const routings = await correspondenceRouting.find({
           filters: { "correspondence._id": new ObjectId(idOf(draft)) },
+          sort: { sequence: 1 },
         }).toArray();
-        assertEquals(routings.length, 1);
-        assertEquals(routings[0].action, "approve");
-        assertEquals(routings[0].isBlocking, true);
-        assertEquals(routings[0].status, "pending");
+        assertEquals(routings.length, 2);
+        const approvalRouting = routings.find((row) =>
+          row.action === "approve"
+        );
+        assert(approvalRouting);
+        assertEquals(approvalRouting?.isBlocking, true);
+        assertEquals(approvalRouting?.status, "pending");
+        assertEquals(approvalRouting?.sequence, 2);
+        assertEquals(
+          new Date(String(approvalRouting?.dueDate)).toISOString(),
+          approvalDueDate.toISOString(),
+        );
 
         const signatures = await correspondenceSignature.find({
           filters: { "correspondence._id": new ObjectId(idOf(draft)) },
@@ -722,6 +891,27 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
       const stored = await getRule(managerActor, { _id: idOf(ruleDoc) });
       assertEquals(stored?.priority, 100);
 
+      const projected = await testRule(managerActor, {
+        _id: idOf(ruleDoc),
+        context: {
+          correspondence: { priority: "High" },
+          organizationId: organizationA,
+        },
+        get: { matched: 1 },
+      });
+      assertEquals(projected.matched, true);
+      assertEquals("ruleId" in projected, false);
+
+      await updateRule(managerActor, {
+        _id: idOf(ruleDoc),
+        fields: { categoryId: categoryA },
+      });
+      const categorized = await getRule(managerActor, { _id: idOf(ruleDoc) });
+      assertEquals(
+        String((categorized?.category as Doc)?._id),
+        categoryA,
+      );
+
       const list = await listRules(orgHeadActor, {
         organizationId: organizationA,
         search: "Testable",
@@ -731,7 +921,7 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
         await countRules(orgHeadActor, {
           organizationId: organizationA,
         }),
-        8,
+        12,
       );
 
       await assertRejects(
@@ -739,6 +929,19 @@ Deno.test("correspondence rule engine (integration)", async (t) => {
           await addRule(authorActor, {
             organizationId: organizationA,
             name: "Forbidden rule",
+            trigger: "on_create",
+            conditions: [],
+            actions: [],
+          }),
+        Error,
+        "You cant do this",
+      );
+
+      await assertRejects(
+        async () =>
+          await addRule(orgHeadActor, {
+            organizationId: organizationB,
+            name: "Cross org rule",
             trigger: "on_create",
             conditions: [],
             actions: [],

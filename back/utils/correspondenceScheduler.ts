@@ -15,11 +15,7 @@ import {
   evaluateCorrespondenceRules,
   type RuleActor,
 } from "./correspondenceRules.ts";
-import {
-  createCorrespondenceNotification,
-  notifyDueSoon,
-  notifyOverdue,
-} from "./correspondenceNotifications.ts";
+import { notifyDueSoon, notifyOverdue } from "./correspondenceNotifications.ts";
 
 type Doc = Record<string, unknown>;
 
@@ -124,36 +120,6 @@ const loadOrganizationCorrespondences = async (
       createdBy: { _id: 1, first_name: 1, last_name: 1 },
     },
   }).toArray();
-};
-
-const unitHeadId = async (unitId: string | null): Promise<string | null> => {
-  const objectId = toObjectId(unitId);
-  if (!objectId) return null;
-
-  const models = await loadModels();
-  const unit = models.unit;
-  if (!unit) return null;
-
-  try {
-    const doc = await unit.findOne({
-      filters: { _id: objectId },
-      projection: { _id: 1, head: { _id: 1 } },
-    });
-    return relationId(doc?.head);
-  } catch {
-    return null;
-  }
-};
-
-const routingRecipientIds = async (routing: Doc): Promise<string[]> => {
-  const ids: string[] = [];
-  const direct = relationId(routing.toUser);
-  if (direct) ids.push(direct);
-
-  const head = await unitHeadId(relationId(routing.toUnit));
-  if (head) ids.push(head);
-
-  return dedupeIds(ids);
 };
 
 export const runCorrespondenceAutomation = async (input: {
@@ -317,6 +283,7 @@ export const runCorrespondenceAutomation = async (input: {
         });
 
         result.scheduledRules += evaluation.matchedRuleIds.length;
+        result.notificationsCreated += evaluation.notificationsCreated;
       } catch {
         // Scheduled rules must never fail the automation run.
       }
@@ -326,23 +293,4 @@ export const runCorrespondenceAutomation = async (input: {
   }
 
   return result;
-};
-
-export const dueSoonNotification = async (
-  routing: Doc,
-  now: Date,
-): Promise<number> => {
-  const ids = await routingRecipientIds(routing);
-  if (ids.length === 0) return 0;
-
-  return await createCorrespondenceNotification({
-    userIds: ids,
-    correspondenceId: relationId(routing.correspondence) ?? undefined,
-    routingId: normalizeId(routing._id) ?? undefined,
-    title: "Correspondence due soon",
-    body: "A routed correspondence is approaching its due date.",
-    dedupeKey: `due:${normalizeId(routing._id)}:${
-      now.toISOString().slice(0, 10)
-    }`,
-  });
 };

@@ -54,6 +54,7 @@ export type RuleEvaluationResult = {
   matchedRuleIds: string[];
   appliedActions: string[];
   errors: string[];
+  notificationsCreated: number;
 };
 
 type Doc = Record<string, unknown>;
@@ -158,7 +159,15 @@ const fieldValue = (context: RuleContext, field: string): unknown => {
     case "senderName": {
       const sender = correspondence.sender as Doc | null | undefined;
       const external = sender?.external as Doc | null | undefined;
-      return external?.name;
+      if (sender?.kind === "external") return external?.name;
+
+      const createdBy = correspondence.createdBy as Doc | null | undefined;
+      const fullName = [createdBy?.first_name, createdBy?.last_name]
+        .map((part) => String(part ?? "").trim())
+        .filter(Boolean)
+        .join(" ");
+
+      return fullName || external?.name || sender?.name;
     }
     case "senderUnitId":
       return relationId(correspondence.senderUnit) ??
@@ -211,20 +220,47 @@ const containsValue = (actual: unknown, expected: unknown): boolean => {
   return lower(actual).includes(lower(expected));
 };
 
-const keywordMatches = (
-  context: RuleContext,
-  expected: unknown,
-): boolean => {
+const keywordCandidates = (context: RuleContext): string[] => {
   const correspondence = context.correspondence ?? {};
   const keywords = Array.isArray(correspondence.keywords)
     ? correspondence.keywords.map((keyword) => lower(keyword))
     : [];
+
+  return [
+    ...keywords,
+    lower(correspondence.subject),
+    lower(correspondence.content),
+  ];
+};
+
+const keywordMatches = (
+  context: RuleContext,
+  expected: unknown,
+): boolean => {
   const needle = lower(expected);
+  return keywordCandidates(context).some((candidate) =>
+    candidate.includes(needle)
+  );
+};
 
-  if (keywords.some((keyword) => keyword.includes(needle))) return true;
+const keywordStartsWith = (
+  context: RuleContext,
+  expected: unknown,
+): boolean => {
+  const needle = lower(expected);
+  return keywordCandidates(context).some((candidate) =>
+    candidate.startsWith(needle)
+  );
+};
 
-  return lower(correspondence.subject).includes(needle) ||
-    lower(correspondence.content).includes(needle);
+const keywordEndsWith = (
+  context: RuleContext,
+  expected: unknown,
+): boolean => {
+  const needle = lower(expected);
+  return keywordCandidates(context).some((candidate) =>
+    candidate.endsWith(needle)
+  );
 };
 
 const numericComparison = (
@@ -285,9 +321,9 @@ const matchesCondition = (
       case "contains":
         return keywordMatches(context, coerceValue(condition));
       case "starts_with":
-        return keywordMatches(context, condition.value ?? "");
+        return keywordStartsWith(context, condition.value ?? "");
       case "ends_with":
-        return keywordMatches(context, condition.value ?? "");
+        return keywordEndsWith(context, condition.value ?? "");
       case "in":
         return parseList(condition.value ?? "").some((entry) =>
           keywordMatches(context, entry)
@@ -467,6 +503,23 @@ const loadActionTarget = async (
   return doc;
 };
 
+const nextRoutingSequence = async (
+  correspondenceObjectId: ObjectId,
+): Promise<number> => {
+  const models = await loadModels();
+  const routingModel = models.correspondenceRouting;
+  if (!routingModel) return 1;
+
+  const rows = await routingModel.find({
+    filters: { "correspondence._id": correspondenceObjectId },
+    projection: { sequence: 1 },
+    sort: { sequence: -1 },
+    limit: 1,
+  }).toArray();
+
+  return rows.length === 0 ? 1 : (Number(rows[0].sequence) || 0) + 1;
+};
+
 const nextSignatureOrder = async (
   correspondenceObjectId: ObjectId,
 ): Promise<number> => {
@@ -482,6 +535,23 @@ const nextSignatureOrder = async (
   }).toArray();
 
   return rows.length === 0 ? 1 : (Number(rows[0].order) || 0) + 1;
+};
+
+const assertTagsExist = async (tagIds: unknown[]): Promise<void> => {
+  if (tagIds.length === 0) return;
+
+  const models = await loadModels();
+  const tagModel = models.tag;
+  if (!tagModel) throw new Error("tag model is unavailable");
+
+  for (const raw of tagIds) {
+    const objectId = requireObjectId(raw, "tag id");
+    const tag = await tagModel.findOne({
+      filters: { _id: objectId },
+      projection: { _id: 1 },
+    });
+    if (!tag) throw new Error("Tag not found");
+  }
 };
 
 const appendTags = async (
@@ -570,6 +640,7 @@ const applyAction = async (
     organizationId: string;
     context: RuleContext;
     actor: RuleActor;
+    metrics: { notificationsCreated: number };
   },
 ): Promise<void> => {
   const params = action.params ?? {};
@@ -683,6 +754,7 @@ const applyAction = async (
         ...(Array.isArray(params.tagIds) ? params.tagIds : []),
         ...(params.tagId !== undefined ? [params.tagId] : []),
       ];
+      await assertTagsExist(rawTags);
       await appendTags(correspondenceObjectId, rawTags);
       return;
     }
@@ -735,7 +807,7 @@ const applyAction = async (
         "./correspondenceNotifications.ts"
       );
 
-      await createCorrespondenceNotification({
+      const created = await createCorrespondenceNotification({
         userIds: Array.isArray(params.userIds)
           ? params.userIds.map((id) => String(id))
           : undefined,
@@ -760,6 +832,7 @@ const applyAction = async (
           type: action.type,
         },
       });
+      input.metrics.notificationsCreated += created;
       return;
     }
     case "request_approval": {
@@ -817,16 +890,22 @@ const applyAction = async (
         };
       }
 
+      const dueDateValue = params.dueDate ?? correspondence.dueDate;
+      const dueDate = dueDateValue ? new Date(String(dueDateValue)) : undefined;
+
       const created = await routingModel.insertOne({
         doc: {
           action: "approve",
           status: "pending",
-          sequence: 1,
+          sequence: await nextRoutingSequence(correspondenceObjectId),
           instruction: params.instruction
             ? String(params.instruction)
             : undefined,
           isBlocking: true,
           isUrgent: correspondence.priority === "Urgent",
+          dueDate: dueDate && !Number.isNaN(dueDate.getTime())
+            ? dueDate
+            : undefined,
         },
         relations,
       });
@@ -1046,7 +1125,9 @@ export const evaluateCorrespondenceRules = async (input: {
     matchedRuleIds: [],
     appliedActions: [],
     errors: [],
+    notificationsCreated: 0,
   };
+  const metrics = { notificationsCreated: 0 };
 
   let rules: Doc[];
   try {
@@ -1082,6 +1163,7 @@ export const evaluateCorrespondenceRules = async (input: {
           organizationId: input.organizationId,
           context: input.context,
           actor: input.actor,
+          metrics,
         });
         result.appliedActions.push(action.type);
       } catch (error) {
@@ -1103,5 +1185,6 @@ export const evaluateCorrespondenceRules = async (input: {
     if (rule.stopOnMatch !== false && !failed) break;
   }
 
+  result.notificationsCreated = metrics.notificationsCreated;
   return result;
 };

@@ -7,6 +7,7 @@
  * primary action that triggered them.
  */
 import { ObjectId } from "lesan";
+import { isCorrespondenceParticipant } from "../src/correspondence/readScope.ts";
 
 export type CorrespondenceNotificationChannel = "in_app" | "email" | "sms";
 
@@ -135,27 +136,58 @@ const resolveUnitHeadIds = async (unitIds: string[]): Promise<string[]> => {
   return heads;
 };
 
-const userExists = async (userId: string): Promise<boolean> => {
+const loadUserContext = async (
+  userId: string,
+): Promise<Doc | null> => {
   const models = await loadModels();
   const userModel = models.user;
-  if (!userModel) return false;
+  if (!userModel) return null;
 
   const objectId = toObjectId(userId);
-  if (!objectId) return false;
+  if (!objectId) return null;
 
   try {
-    const user = await userModel.findOne({
+    return await userModel.findOne({
       filters: { _id: objectId },
-      projection: { _id: 1 },
+      projection: {
+        _id: 1,
+        organizations: { _id: 1 },
+        units: { organization: { _id: 1 } },
+      },
     });
-    return Boolean(user);
   } catch {
-    return false;
+    return null;
   }
+};
+
+const userBelongsToOrganization = (
+  userDoc: Doc | null,
+  organizationId: string | null,
+): boolean => {
+  if (organizationId === null) return true;
+  if (!userDoc) return false;
+
+  const organizations = Array.isArray(userDoc.organizations)
+    ? userDoc.organizations as Doc[]
+    : [];
+  if (
+    organizations.some((organization) =>
+      normalizeId(organization?._id) === organizationId
+    )
+  ) {
+    return true;
+  }
+
+  const units = Array.isArray(userDoc.units) ? userDoc.units as Doc[] : [];
+  return units.some((unit) =>
+    normalizeId((unit.organization as Doc | null | undefined)?._id) ===
+      organizationId
+  );
 };
 
 const resolveRecipients = async (
   input: CreateCorrespondenceNotificationInput,
+  correspondence: Doc | null,
 ): Promise<string[]> => {
   const userIds = (input.userIds ?? [])
     .map((id) => normalizeId(id))
@@ -163,9 +195,88 @@ const resolveRecipients = async (
   const unitIds = (input.unitIds ?? [])
     .map((id) => normalizeId(id))
     .filter((id): id is string => id !== null);
-  const heads = await resolveUnitHeadIds(unitIds);
+
+  const isSecret = correspondence?.confidentiality === "Secret";
+  const heads = isSecret ? [] : await resolveUnitHeadIds(unitIds);
 
   return dedupe([...userIds, ...heads]);
+};
+
+const correspondenceOrganizationId = (
+  correspondence: Doc | null,
+): string | null => {
+  if (!correspondence) return null;
+  return normalizeId(
+    (correspondence.organization as Doc | null | undefined)?._id,
+  );
+};
+
+const insertNotificationRow = async (
+  notificationModel: DbModel,
+  input: {
+    userId: ObjectId;
+    correspondenceId?: ObjectId;
+    routingId?: ObjectId;
+    channel: CorrespondenceNotificationChannel;
+    title: string;
+    body: string;
+    payload?: Record<string, unknown>;
+    dedupeKey?: string;
+  },
+): Promise<boolean> => {
+  if (input.dedupeKey) {
+    const existing = await notificationModel.findOne({
+      filters: {
+        "user._id": input.userId,
+        dedupeKey: input.dedupeKey,
+      },
+      projection: { _id: 1 },
+    });
+    if (existing) return false;
+  }
+
+  const relations: Record<string, unknown> = {
+    user: {
+      _ids: input.userId,
+      relatedRelations: { correspondenceNotifications: true },
+    },
+  };
+
+  if (input.correspondenceId) {
+    relations.correspondence = {
+      _ids: input.correspondenceId,
+      relatedRelations: { notifications: true },
+    };
+  }
+
+  if (input.routingId) {
+    relations.routing = {
+      _ids: input.routingId,
+      relatedRelations: { notifications: true },
+    };
+  }
+
+  const inserted = await notificationModel.insertOne({
+    doc: {
+      channel: input.channel,
+      status: "pending",
+      title: input.title,
+      body: input.body,
+      payload: input.payload,
+      ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+    },
+    relations,
+  });
+
+  if (!inserted?._id) return false;
+
+  try {
+    await dispatchNotification(String(inserted._id));
+  } catch {
+    // Dispatch is best-effort; in-app rows remain readable.
+  }
+
+  return true;
 };
 
 export const createCorrespondenceNotification = async (
@@ -174,77 +285,74 @@ export const createCorrespondenceNotification = async (
   let created = 0;
 
   try {
-    const recipients = await resolveRecipients(input);
+    const correspondence = await loadCorrespondence(
+      input.correspondenceId ?? null,
+    );
+    const recipients = await resolveRecipients(input, correspondence);
     if (recipients.length === 0) return 0;
 
     const models = await loadModels();
     const notificationModel = models.correspondenceNotification;
     if (!notificationModel) return 0;
 
-    const channel = input.channel ?? "in_app";
+    const requestedChannel = input.channel ?? "in_app";
+    const organizationId = correspondenceOrganizationId(correspondence);
+    const isSecret = correspondence?.confidentiality === "Secret";
+    const correspondenceObjectId = toObjectId(input.correspondenceId);
+    const routingObjectId = toObjectId(input.routingId);
 
     for (const userId of recipients) {
       try {
-        if (!(await userExists(userId))) continue;
+        const userDoc = await loadUserContext(userId);
+        if (!userDoc) continue;
+
+        if (correspondence) {
+          if (!userBelongsToOrganization(userDoc, organizationId)) continue;
+          if (
+            isSecret &&
+            !isCorrespondenceParticipant(correspondence, userId)
+          ) {
+            continue;
+          }
+        }
 
         const userObjectId = toObjectId(userId);
         if (!userObjectId) continue;
 
-        const dedupeKey = effectiveDedupeKey(input.dedupeKey, userId);
+        const baseDedupeKey = effectiveDedupeKey(input.dedupeKey, userId);
 
-        if (dedupeKey) {
-          const existing = await notificationModel.findOne({
-            filters: {
-              "user._id": userObjectId,
-              dedupeKey,
-            },
-            projection: { _id: 1 },
-          });
-          if (existing) continue;
-        }
-
-        const relations: Record<string, unknown> = {
-          user: {
-            _ids: userObjectId,
-            relatedRelations: { correspondenceNotifications: true },
-          },
-        };
-
-        const correspondenceObjectId = toObjectId(input.correspondenceId);
-        if (correspondenceObjectId) {
-          relations.correspondence = {
-            _ids: correspondenceObjectId,
-            relatedRelations: { notifications: true },
-          };
-        }
-
-        const routingObjectId = toObjectId(input.routingId);
-        if (routingObjectId) {
-          relations.routing = {
-            _ids: routingObjectId,
-            relatedRelations: { notifications: true },
-          };
-        }
-
-        const inserted = await notificationModel.insertOne({
-          doc: {
-            channel,
-            status: "pending",
+        if (
+          await insertNotificationRow(notificationModel, {
+            userId: userObjectId,
+            correspondenceId: correspondenceObjectId ?? undefined,
+            routingId: routingObjectId ?? undefined,
+            channel: "in_app",
             title: input.title,
             body: input.body,
             payload: input.payload,
-            dedupeKey,
-          },
-          relations,
-        });
+            dedupeKey: baseDedupeKey,
+          })
+        ) {
+          created += 1;
+        }
 
-        if (!inserted?._id) continue;
-
-        created += 1;
-        try {
-          await dispatchNotification(String(inserted._id));
-        } catch {
-          // Dispatch is best-effort; in-app rows remain readable.
+        if (requestedChannel !== "in_app") {
+          if (
+            await insertNotificationRow(notificationModel, {
+              userId: userObjectId,
+              correspondenceId: correspondenceObjectId ?? undefined,
+              routingId: routingObjectId ?? undefined,
+              channel: requestedChannel,
+              title: input.title,
+              body: input.body,
+              payload: input.payload,
+              dedupeKey: baseDedupeKey
+                ? `${baseDedupeKey}:${requestedChannel}`
+                : undefined,
+            })
+          ) {
+            created += 1;
+          }
         }
       } catch (error) {
         if (isDuplicateKeyError(error)) continue;
@@ -276,6 +384,26 @@ export const dispatchNotification = async (
 
     const now = new Date();
     const channel = String(notification.channel ?? "in_app");
+
+    if (channel === "email" || channel === "sms") {
+      const correspondence = await loadCorrespondence(
+        relationId(notification.correspondence),
+      );
+
+      if (correspondence?.confidentiality === "Secret") {
+        await notificationModel.findOneAndUpdate({
+          filter: { _id: objectId },
+          update: {
+            $set: {
+              status: "failed",
+              error: "External dispatch is disabled for Secret correspondence",
+              updatedAt: now,
+            },
+          },
+        });
+        return;
+      }
+    }
 
     try {
       if (channel === "email" || channel === "sms") {
