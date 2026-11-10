@@ -39,6 +39,7 @@ import { correspondenceRoutingSetup } from "./correspondenceRouting/mod.ts";
 import { correspondenceTemplateSetup } from "./correspondenceTemplate/mod.ts";
 import { correspondenceCategorySetup } from "./correspondenceCategory/mod.ts";
 import { correspondenceSignatureSetup } from "./correspondenceSignature/mod.ts";
+import { correspondenceLinkSetup } from "./correspondenceLink/mod.ts";
 
 export const functionsSetup = () => {
   userSetup();
@@ -81,4 +82,5 @@ export const functionsSetup = () => {
   correspondenceTemplateSetup();
   correspondenceCategorySetup();
   correspondenceSignatureSetup();
+  correspondenceLinkSetup();
 };

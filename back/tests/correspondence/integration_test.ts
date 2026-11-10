@@ -48,6 +48,7 @@ const mod = await import("../../mod.ts") as unknown as {
   fiscalYear: Model;
   budgetLine: Model;
   purchasingRequest: Model;
+  stepApproval: Model;
 };
 
 const {
@@ -66,11 +67,17 @@ const {
   fiscalYear,
   budgetLine,
   purchasingRequest,
+  stepApproval,
 } = mod;
 
-const { createCorrespondence } = await import(
-  "../../src/correspondence/service.ts"
-);
+const {
+  classifyCorrespondence,
+  createCorrespondence,
+  createDraftPurchasingRequestFromCorrespondence,
+  getLinkedContext,
+  linkEntity,
+  suggestCorrespondenceRouting,
+} = await import("../../src/correspondence/service.ts");
 const { createCorrespondenceIndexes } = await import("../../models/mod.ts");
 const { assertLinkReadAccess, loadLinkedContext, snapshotLinkedEntity } =
   await import("../../utils/correspondenceIntegration.ts");
@@ -438,7 +445,11 @@ Deno.test("correspondence integration safe reads (integration)", async (t) => {
   const authorDoc = await createUser({
     label: "author",
     role: employeeRole,
-    features: ["canManageCorrespondence"],
+    features: [
+      "canManageCorrespondence",
+      "canUseCorrespondenceAI",
+      "canRegisterPurchaseRequest",
+    ],
     unitIds: [unitA],
     organizationIds: [organizationA],
   });
@@ -759,7 +770,223 @@ Deno.test("correspondence integration safe reads (integration)", async (t) => {
       },
     );
 
-    // Part B (createDraftPurchasingRequest) appends further steps here.
+    // Part B — linked-entity writes, AI actions, and draft PR creation.
+    const financeUnit = await createUnit(
+      organizationA,
+      "Finance",
+      "Finance",
+    );
+    const foreignCorrespondenceDoc = await createCorrespondence(managerActor, {
+      organizationId: organizationB,
+      direction: "internal",
+      subject: "Foreign readable correspondence",
+      senderUnitId: unitB,
+      ownerUnitId: unitB,
+      recipients: [{ kind: "to", userId: idOf(foreignDoc) }],
+    }) as Doc;
+    const foreignCorrespondenceId = idOf(foreignCorrespondenceDoc);
+    const noLinksCorrespondenceDoc = await createCorrespondence(authorActor, {
+      organizationId: organizationA,
+      direction: "internal",
+      subject: "Correspondence without links",
+      senderUnitId: unitA,
+      ownerUnitId: unitA,
+    }) as Doc;
+    const noLinksCorrespondenceId = idOf(noLinksCorrespondenceDoc);
+    const persianCorrespondenceDoc = await createCorrespondence(authorActor, {
+      organizationId: organizationA,
+      direction: "incoming",
+      subject: "درخواست فوری",
+      content: "لطفا درخواست فوری خرید را بررسی کنید",
+      senderUnitId: unitA,
+      ownerUnitId: unitA,
+    }) as Doc;
+    const persianCorrespondenceId = idOf(persianCorrespondenceDoc);
+    const financeCorrespondenceDoc = await createCorrespondence(authorActor, {
+      organizationId: organizationA,
+      direction: "internal",
+      subject: "درخواست پرداخت مالی",
+      senderUnitId: unitA,
+      ownerUnitId: unitA,
+    }) as Doc;
+    const financeCorrespondenceId = idOf(financeCorrespondenceDoc);
+
+    await t.step(
+      "linkEntity creates a reference link with snapshot and dedupes duplicates",
+      async () => {
+        const filter = {
+          "correspondence._id": new ObjectId(correspondenceId),
+        };
+        const before = await correspondenceLink.countDocument({
+          filter,
+        });
+
+        const created = await linkEntity(authorActor, {
+          _id: correspondenceId,
+          entityType: "wareModel",
+          entityId: hierarchy.wareModelId,
+        }) as Doc;
+
+        assertEquals(created.entityType, "wareModel");
+        assertEquals(created.entityId, hierarchy.wareModelId);
+        assertEquals(created.relation, "reference");
+        assertEquals(created.autoCreated, false);
+        assertEquals((created.snapshot as Doc).name, "Model A");
+
+        const duplicate = await linkEntity(authorActor, {
+          _id: correspondenceId,
+          entityType: "wareModel",
+          entityId: hierarchy.wareModelId,
+        }) as Doc;
+        assertEquals(idOf(duplicate), idOf(created));
+
+        const after = await correspondenceLink.countDocument({ filter });
+        assertEquals(after, before + 1);
+      },
+    );
+
+    await t.step(
+      "linkEntity rejects an inaccessible foreign-org entity",
+      async () => {
+        await assertRejects(
+          () =>
+            linkEntity(foreignActor, {
+              _id: foreignCorrespondenceId,
+              entityType: "purchasingRequest",
+              entityId: purchasingRequestId,
+            }),
+          Error,
+          "You cant do this",
+        );
+      },
+    );
+
+    await t.step(
+      "createDraftPurchasingRequestFromCorrespondence creates an unsubmitted Draft",
+      async () => {
+        const created = await createDraftPurchasingRequestFromCorrespondence(
+          authorActor,
+          {
+            _id: correspondenceId,
+            wareModelId: hierarchy.wareModelId,
+            quantity: 3,
+            requestingUnitId: unitA,
+          },
+        ) as Doc;
+
+        assertEquals(created.status, "Draft");
+        assertEquals(created.title, "Integration correspondence");
+        assertEquals(created.quantity, 3);
+        assertEquals(created.currentStep, 0);
+        assert(!created.process);
+
+        const createdId = idOf(created);
+        const approvals = await stepApproval.countDocument({
+          filter: { "purchasingRequest._id": new ObjectId(createdId) },
+        });
+        assertEquals(approvals, 0);
+
+        const link = await correspondenceLink.findOne({
+          filters: {
+            "correspondence._id": new ObjectId(correspondenceId),
+            entityType: "purchasingRequest",
+            entityId: createdId,
+            relation: "created_from",
+          },
+        }) as Doc | null;
+        assert(link);
+        assertEquals(link.autoCreated, true);
+
+        await assertRejects(
+          () =>
+            createDraftPurchasingRequestFromCorrespondence(authorActor, {
+              _id: noLinksCorrespondenceId,
+              requestingUnitId: unitA,
+            }),
+          Error,
+        );
+
+        await assertRejects(
+          () =>
+            createDraftPurchasingRequestFromCorrespondence(foreignActor, {
+              _id: foreignCorrespondenceId,
+              wareModelId: hierarchy.wareModelId,
+              requestingUnitId: unitB,
+            }),
+          Error,
+          "You cant do this",
+        );
+      },
+    );
+
+    await t.step(
+      "classifyCorrespondence applies type and priority without changing confidentiality",
+      async () => {
+        const result = await classifyCorrespondence(authorActor, {
+          _id: persianCorrespondenceId,
+          force: true,
+        });
+
+        assertEquals(result.type, "request");
+        assertEquals(result.priority, "Urgent");
+        assertEquals(result.applied, true);
+        assert(result.confidence > 0);
+        assert(result.keywords.includes("درخواست"));
+        assert(result.keywords.includes("فوری"));
+
+        const updated = await correspondence.findOne({
+          filters: { _id: new ObjectId(persianCorrespondenceId) },
+        }) as Doc;
+
+        assertEquals(updated.type, "request");
+        assertEquals(updated.priority, "Urgent");
+        assertEquals(updated.confidentiality, "Internal");
+      },
+    );
+
+    await t.step(
+      "suggestCorrespondenceRouting returns a finance unit with a reason",
+      async () => {
+        const suggestions = await suggestCorrespondenceRouting(authorActor, {
+          _id: financeCorrespondenceId,
+          limit: 10,
+        });
+
+        assert(suggestions.length > 0);
+        const finance = suggestions.find((entry) =>
+          entry.unitId === financeUnit
+        );
+        assert(finance);
+        assert(finance.reason.length > 0);
+      },
+    );
+
+    await t.step(
+      "getLinkedContext aggregates links and does not mutate the correspondence",
+      async () => {
+        const before = await correspondence.findOne({
+          filters: { _id: new ObjectId(correspondenceId) },
+        }) as Doc;
+
+        const context = await getLinkedContext(authorActor, {
+          _id: correspondenceId,
+        }) as { links: LinkContextEntry[]; summary: Doc };
+
+        assert(context.links.length >= 1);
+        assert(typeof context.summary.total === "number");
+
+        const after = await correspondence.findOne({
+          filters: { _id: new ObjectId(correspondenceId) },
+        }) as Doc;
+
+        assertEquals(String(before.updatedAt), String(after.updatedAt));
+        assertEquals(
+          (before.history as unknown[]).length,
+          (after.history as unknown[]).length,
+        );
+      },
+    );
+
     assertEquals(typeof correspondence, "object");
   } finally {
     await dropTestDatabase();

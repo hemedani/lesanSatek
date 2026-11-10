@@ -15,6 +15,11 @@ import { bulkActionSetup } from "./bulkAction/mod.ts";
 import { referSetup } from "./refer/mod.ts";
 import { assignSetup } from "./assign/mod.ts";
 import { markReadSetup } from "./markRead/mod.ts";
+import { linkEntitySetup } from "./linkEntity/mod.ts";
+import { getLinkedContextSetup } from "./getLinkedContext/mod.ts";
+import { classifySetup } from "./classify/mod.ts";
+import { suggestRoutingSetup } from "./suggestRouting/mod.ts";
+import { createDraftPurchasingRequestSetup } from "./createDraftPurchasingRequest/mod.ts";
 
 export const correspondenceSetup = () => {
   addSetup();
@@ -34,4 +39,9 @@ export const correspondenceSetup = () => {
   referSetup();
   assignSetup();
   markReadSetup();
+  linkEntitySetup();
+  getLinkedContextSetup();
+  classifySetup();
+  suggestRoutingSetup();
+  createDraftPurchasingRequestSetup();
 };

@@ -15,6 +15,21 @@ import {
   notifyStatusChanged,
 } from "../../utils/correspondenceNotifications.ts";
 import {
+  type ClassificationResult,
+  getCorrespondenceAIProvider,
+} from "../../utils/correspondenceAI.ts";
+import { suggestRouting } from "../../utils/correspondenceRoutingAdvisor.ts";
+import {
+  assertWareModelAccess,
+  type WareModelRef,
+} from "../../utils/checkWareModelAccess.ts";
+import {
+  assertLinkReadAccess,
+  type LinkEntityType,
+  loadLinkedContext,
+  snapshotLinkedEntity,
+} from "../../utils/correspondenceIntegration.ts";
+import {
   correspondenceConfidentialityMatch,
   type CorrespondenceConfidentialityOptions,
   correspondenceReadMatch,
@@ -135,6 +150,16 @@ type DbModel = {
     filters: Record<string, unknown>;
     projection?: Record<string, unknown>;
   }) => Promise<Record<string, unknown> | null>;
+  find: (args: {
+    filters: Record<string, unknown>;
+    projection?: Record<string, unknown>;
+    sort?: Record<string, unknown>;
+    skip?: number;
+    limit?: number;
+  }) => { toArray: () => Promise<Record<string, unknown>[]> };
+  countDocument: (args: {
+    filter: Record<string, unknown>;
+  }) => Promise<number>;
   aggregation: (args: {
     pipeline: Record<string, unknown>[];
     projection?: Record<string, unknown>;
@@ -155,6 +180,9 @@ type DbModels = {
   correspondenceTemplate: DbModel;
   correspondenceSignature: DbModel;
   correspondenceRouting: DbModel;
+  correspondenceLink: DbModel;
+  purchasingRequest: DbModel;
+  wareModel: DbModel;
   organization: DbModel;
   unit: DbModel;
   user: DbModel;
@@ -4748,6 +4776,726 @@ export const rejectSignature = async (
 
   return await correspondenceSignature.findOne({
     filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export type LinkEntityInput = {
+  _id: string;
+  entityType: string;
+  entityId: string;
+  relation?: string;
+  note?: string;
+  get?: Record<string, unknown>;
+};
+
+export type GetLinkedContextInput = { _id: string };
+
+export type ClassifyCorrespondenceInput = {
+  _id: string;
+  force?: boolean;
+  get?: Record<string, unknown>;
+};
+
+export type SuggestCorrespondenceRoutingInput = {
+  _id: string;
+  limit?: number;
+};
+
+export type CreateDraftPurchasingRequestInput = {
+  _id: string;
+  wareModelId?: string;
+  quantity?: number;
+  requestingUnitId?: string;
+  get?: Record<string, unknown>;
+};
+
+export type AddCorrespondenceLinkInput = {
+  correspondenceId: string;
+  entityType: string;
+  entityId: string;
+  relation?: string;
+  note?: string;
+  get?: Record<string, unknown>;
+};
+
+export type CorrespondenceLinkFilter = {
+  correspondenceId?: string;
+  entityType?: string;
+  entityId?: string;
+  relation?: string;
+  page?: number;
+  limit?: number;
+  get?: Record<string, unknown>;
+};
+
+const relationIdOf = (
+  doc: Record<string, unknown> | null | undefined,
+  key: string,
+): string | null => {
+  if (!doc) return null;
+
+  const value = doc[key];
+  if (!value || typeof value !== "object") return null;
+
+  return normalizeId((value as Record<string, unknown>)._id);
+};
+
+const assertLinkWritableCorrespondence = (
+  doc: Record<string, unknown>,
+): void => {
+  const status = String(doc.status ?? "");
+
+  if (status === "Archived" || status === "Cancelled") {
+    throwError("Correspondence is read-only in its current state");
+  }
+};
+
+const assertCanUseCorrespondenceAI = (actor: CorrespondenceActor): void => {
+  if (!actor.user) return throwError(FORBIDDEN);
+
+  if (
+    !hasFeatureForActor(
+      actor.activeRole,
+      actor.user,
+      "canUseCorrespondenceAI",
+    )
+  ) {
+    throwError(FORBIDDEN);
+  }
+};
+
+const createCorrespondenceLinkRecord = async (
+  actor: CorrespondenceActor,
+  correspondenceDoc: Record<string, unknown>,
+  input: {
+    entityType: string;
+    entityId: string;
+    relation?: string;
+    note?: string;
+    get?: Record<string, unknown>;
+    autoCreated?: boolean;
+    snapshot?: Record<string, unknown> | null;
+    dedupe?: boolean;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const { correspondenceLink } = await loadModels();
+  const correspondenceObjectId = toObjectId(correspondenceDoc._id);
+  const createdByObjectId = toObjectId(actor.user._id);
+
+  if (!correspondenceObjectId || !createdByObjectId) throwError(FORBIDDEN);
+
+  const relation = input.relation ?? "reference";
+
+  if (input.dedupe !== false) {
+    const existing = await correspondenceLink.findOne({
+      filters: {
+        "correspondence._id": correspondenceObjectId,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        relation,
+      },
+    });
+
+    if (existing) {
+      if (!input.get) return existing;
+
+      return await correspondenceLink.findOne({
+        filters: { _id: existing._id as ObjectId },
+        projection: input.get,
+      });
+    }
+  }
+
+  const created = await correspondenceLink.insertOne({
+    doc: stripUndefined({
+      entityType: input.entityType,
+      entityId: input.entityId,
+      relation,
+      autoCreated: input.autoCreated ?? false,
+      note: input.note,
+      snapshot: input.snapshot ?? undefined,
+    }),
+    relations: {
+      correspondence: {
+        _ids: correspondenceObjectId,
+        relatedRelations: { links: true },
+      },
+      createdBy: {
+        _ids: createdByObjectId,
+        relatedRelations: { createdCorrespondenceLinks: true },
+      },
+    },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  if (!created?._id) return created;
+
+  const createdObjectId = toObjectId(created._id);
+  if (!createdObjectId) return created;
+
+  return await correspondenceLink.findOne({
+    filters: { _id: createdObjectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const linkEntity = async (
+  actor: CorrespondenceActor,
+  input: LinkEntityInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+  assertLinkWritableCorrespondence(doc);
+
+  const entityType = input.entityType as LinkEntityType;
+  await assertLinkReadAccess(
+    actor.activeRole,
+    actor.user,
+    entityType,
+    input.entityId,
+  );
+
+  const snapshot = await snapshotLinkedEntity(entityType, input.entityId);
+
+  return await createCorrespondenceLinkRecord(actor, doc, {
+    entityType: input.entityType,
+    entityId: input.entityId,
+    relation: input.relation,
+    note: input.note,
+    get: input.get,
+    snapshot,
+  });
+};
+
+export const addCorrespondenceLink = async (
+  actor: CorrespondenceActor,
+  input: AddCorrespondenceLinkInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input.correspondenceId);
+
+  assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+  assertLinkWritableCorrespondence(doc);
+
+  const entityType = input.entityType as LinkEntityType;
+  await assertLinkReadAccess(
+    actor.activeRole,
+    actor.user,
+    entityType,
+    input.entityId,
+  );
+
+  const snapshot = await snapshotLinkedEntity(entityType, input.entityId);
+
+  return await createCorrespondenceLinkRecord(actor, doc, {
+    entityType: input.entityType,
+    entityId: input.entityId,
+    relation: input.relation,
+    note: input.note,
+    get: input.get,
+    snapshot,
+  });
+};
+
+export const getCorrespondenceLink = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceLink } = await loadModels();
+  const link = await correspondenceLink.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!link) return throwError(FORBIDDEN);
+
+  const correspondenceId = relationIdOf(link, "correspondence");
+  if (!correspondenceId) return throwError(FORBIDDEN);
+
+  await loadCorrespondenceForActor(actor, correspondenceId);
+
+  if (!input.get) return link;
+
+  return await correspondenceLink.findOne({
+    filters: { _id: objectId },
+    projection: input.get,
+  });
+};
+
+const correspondenceLinkConditions = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceLinkFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions: Record<string, unknown>[] = [];
+
+  const correspondenceId = normalizeId(filter.correspondenceId);
+
+  if (correspondenceId) {
+    const doc = await loadCorrespondenceForActor(actor, correspondenceId);
+    const objectId = toObjectId(doc._id);
+    if (!objectId) throwError(FORBIDDEN);
+
+    conditions.push({ "correspondence._id": objectId });
+  } else if (!isScopeBypass(actor.activeRole, actor.user)) {
+    throwError(FORBIDDEN);
+  }
+
+  if (filter.entityType !== undefined) {
+    conditions.push({ entityType: filter.entityType });
+  }
+  if (filter.entityId !== undefined) {
+    conditions.push({ entityId: filter.entityId });
+  }
+  if (filter.relation !== undefined) {
+    conditions.push({ relation: filter.relation });
+  }
+
+  return conditions;
+};
+
+export const listCorrespondenceLinks = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceLinkFilter = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions = await correspondenceLinkConditions(actor, filter);
+  const { correspondenceLink } = await loadModels();
+  const limitValue = filter.limit ?? 50;
+  const limit = Number.isFinite(limitValue)
+    ? Math.max(0, Math.floor(limitValue))
+    : 50;
+  const page = Math.max(1, Math.floor(filter.page ?? 1));
+  const skip = limit * (page - 1);
+
+  return await correspondenceLink.find({
+    filters: combineConditions(conditions),
+    sort: { _id: -1 },
+    skip,
+    limit,
+    ...(filter.get ? { projection: filter.get } : {}),
+  }).toArray();
+};
+
+export const countCorrespondenceLinks = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceLinkFilter = {},
+): Promise<number> => {
+  const conditions = await correspondenceLinkConditions(actor, filter);
+  const { correspondenceLink } = await loadModels();
+
+  return await correspondenceLink.countDocument({
+    filter: combineConditions(conditions),
+  });
+};
+
+export const removeCorrespondenceLink = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; hardCascade?: boolean },
+): Promise<unknown> => {
+  if (!isScopeBypass(actor.activeRole, actor.user)) throwError(FORBIDDEN);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceLink } = await loadModels();
+
+  return await correspondenceLink.deleteOne({
+    filter: { _id: objectId },
+    hardCascade: input.hardCascade || false,
+  });
+};
+
+export const getLinkedContext = async (
+  actor: CorrespondenceActor,
+  input: GetLinkedContextInput,
+): Promise<{ links: unknown[]; summary: Record<string, unknown> }> => {
+  await loadCorrespondenceForActor(actor, input._id);
+
+  return await loadLinkedContext(
+    actor.activeRole,
+    actor.user,
+    input._id,
+  ) as { links: unknown[]; summary: Record<string, unknown> };
+};
+
+export const classifyCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: ClassifyCorrespondenceInput,
+): Promise<{
+  categoryId?: string;
+  type?: string;
+  priority?: string;
+  confidentiality?: string;
+  confidence: number;
+  keywords: string[];
+  entities: { type: string; value: string }[];
+  summary?: string;
+  applied: boolean;
+}> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+  assertCanUseCorrespondenceAI(actor);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  const organizationObjectId = toObjectId(organizationId);
+  if (!organizationId || !organizationObjectId) return throwError(FORBIDDEN);
+
+  const { correspondence, correspondenceCategory } = await loadModels();
+  const categoryRows = await correspondenceCategory.find({
+    filters: {
+      "organization._id": organizationObjectId,
+      isActive: true,
+    },
+    projection: { _id: 1, name: 1, keywords: 1 },
+  }).toArray();
+
+  const categories = categoryRows
+    .map((row) => ({
+      _id: normalizeId(row._id) ?? "",
+      name: String(row.name ?? ""),
+      keywords: Array.isArray(row.keywords)
+        ? row.keywords.filter((keyword): keyword is string =>
+          typeof keyword === "string"
+        )
+        : [],
+    }))
+    .filter((category) => category._id !== "");
+
+  let classification: ClassificationResult;
+
+  try {
+    classification = await getCorrespondenceAIProvider().classify({
+      subject: String(doc.subject ?? ""),
+      content: typeof doc.content === "string" ? doc.content : undefined,
+      summary: typeof doc.summary === "string" ? doc.summary : undefined,
+      categories,
+    });
+  } catch {
+    return {
+      confidence: 0,
+      keywords: [],
+      entities: [],
+      applied: false,
+    };
+  }
+
+  const keywords = Array.isArray(classification.keywords)
+    ? classification.keywords
+    : [];
+  const entities = Array.isArray(classification.entities)
+    ? classification.entities
+    : [];
+  const confidence = typeof classification.confidence === "number" &&
+      Number.isFinite(classification.confidence)
+    ? classification.confidence
+    : 0;
+  const categoryId = normalizeId(classification.categoryId);
+  const currentType = String(doc.type ?? "letter");
+  const currentPriority = String(doc.priority ?? "Normal");
+  const hasCategory = relationIdOf(doc, "category") !== null;
+  const applied = input.force === true ||
+    (!hasCategory && currentType === "letter" && currentPriority === "Normal");
+
+  if (applied) {
+    const objectId = toObjectId(doc._id);
+    if (!objectId) return throwError(FORBIDDEN);
+
+    const validCategoryId = categoryId &&
+        categories.some((category) => category._id === categoryId)
+      ? categoryId
+      : null;
+    const categoryObjectId = toObjectId(validCategoryId);
+
+    if (categoryObjectId) {
+      await correspondence.addRelation({
+        filters: { _id: objectId },
+        relations: {
+          category: {
+            _ids: categoryObjectId,
+            relatedRelations: { correspondences: true },
+          },
+        },
+        replace: true,
+      });
+    }
+
+    const now = new Date();
+    const updateFields: Record<string, unknown> = {
+      updatedAt: now,
+      lastActionAt: now,
+    };
+
+    if (classification.type) updateFields.type = classification.type;
+    if (classification.priority) {
+      updateFields.priority = classification.priority;
+    }
+
+    await correspondence.findOneAndUpdate({
+      filter: { _id: objectId },
+      update: {
+        $set: updateFields,
+        $push: {
+          history: buildCorrespondenceHistoryEntry(actor, "classified", {
+            details: stripUndefined({
+              confidence,
+              keywords,
+              categoryId: validCategoryId ?? undefined,
+              type: classification.type,
+              priority: classification.priority,
+            }),
+          }),
+        },
+      },
+    });
+  }
+
+  return {
+    ...(categoryId ? { categoryId } : {}),
+    ...(classification.type ? { type: classification.type } : {}),
+    ...(classification.priority ? { priority: classification.priority } : {}),
+    ...(classification.confidentiality
+      ? { confidentiality: classification.confidentiality }
+      : {}),
+    confidence,
+    keywords,
+    entities,
+    ...(classification.summary !== undefined
+      ? { summary: classification.summary }
+      : {}),
+    applied,
+  };
+};
+
+export const suggestCorrespondenceRouting = async (
+  actor: CorrespondenceActor,
+  input: SuggestCorrespondenceRoutingInput,
+): Promise<
+  { unitId: string; userId?: string; score: number; reason: string }[]
+> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertCanUseCorrespondenceAI(actor);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  return await suggestRouting({
+    correspondence: doc,
+    organizationId,
+    activeRole: actor.activeRole,
+    user: actor.user,
+    limit: input.limit,
+  });
+};
+
+const resolveDraftWareModelId = async (
+  correspondenceObjectId: ObjectId,
+  inputWareModelId?: string,
+): Promise<string | null> => {
+  const explicitId = normalizeId(inputWareModelId);
+  if (explicitId) return explicitId;
+
+  const { correspondenceLink, purchasingRequest } = await loadModels();
+  const wareModelLinks = await correspondenceLink.find({
+    filters: {
+      "correspondence._id": correspondenceObjectId,
+      entityType: "wareModel",
+    },
+    projection: { entityId: 1, _id: 1 },
+    sort: { _id: -1 },
+  }).toArray();
+
+  for (const link of wareModelLinks) {
+    const entityId = normalizeId(link.entityId);
+    if (entityId) return entityId;
+  }
+
+  const requestLinks = await correspondenceLink.find({
+    filters: {
+      "correspondence._id": correspondenceObjectId,
+      entityType: "purchasingRequest",
+    },
+    projection: { entityId: 1, _id: 1 },
+    sort: { _id: -1 },
+  }).toArray();
+
+  for (const link of requestLinks) {
+    const requestObjectId = toObjectId(link.entityId);
+    if (!requestObjectId) continue;
+
+    const request = await purchasingRequest.findOne({
+      filters: { _id: requestObjectId },
+      projection: { wareModel: { _id: 1 } },
+    });
+    const wareModelId = relationIdOf(request, "wareModel");
+    if (wareModelId) return wareModelId;
+  }
+
+  return null;
+};
+
+export const createDraftPurchasingRequestFromCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: CreateDraftPurchasingRequestInput,
+): Promise<Record<string, unknown> | null> => {
+  const doc = await loadCorrespondenceForActor(actor, input._id);
+
+  assertCanWriteCorrespondence(actor.activeRole, actor.user, doc);
+
+  if (
+    !hasFeatureForActor(
+      actor.activeRole,
+      actor.user,
+      "canRegisterPurchaseRequest",
+    )
+  ) {
+    throwError(FORBIDDEN);
+  }
+
+  const correspondenceObjectId = toObjectId(doc._id);
+  if (!correspondenceObjectId) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  const organizationObjectId = toObjectId(organizationId);
+  if (!organizationId || !organizationObjectId) return throwError(FORBIDDEN);
+
+  const wareModelId = await resolveDraftWareModelId(
+    correspondenceObjectId,
+    input.wareModelId,
+  );
+  if (!wareModelId) {
+    throwError("No ware model is available to create a purchasing request");
+    return null;
+  }
+
+  const wareModelObjectId = toObjectId(wareModelId);
+  if (!wareModelObjectId) return throwError(FORBIDDEN);
+
+  const { correspondence, wareModel, purchasingRequest } = await loadModels();
+  const wareModelDoc = await wareModel.findOne({
+    filters: { _id: wareModelObjectId },
+    projection: {
+      _id: 1,
+      name: 1,
+      wareType: { _id: 1 },
+      wareClass: { _id: 1 },
+      wareGroup: { _id: 1 },
+    },
+  });
+
+  if (!wareModelDoc) return throwError(FORBIDDEN);
+
+  await assertWareModelAccess(
+    actor.user,
+    actor.activeRole,
+    wareModelDoc as WareModelRef,
+  );
+
+  const requestingUnitId = normalizeId(input.requestingUnitId) ??
+    relationIdOf(doc, "ownerUnit") ??
+    relationIdOf(doc, "senderUnit");
+  if (!requestingUnitId) return throwError(FORBIDDEN);
+
+  await assertUnitsBelongToOrganization(organizationId, [requestingUnitId]);
+
+  const requestingUnitObjectId = toObjectId(requestingUnitId);
+  const requesterObjectId = toObjectId(actor.user._id);
+  if (!requestingUnitObjectId || !requesterObjectId) {
+    return throwError(FORBIDDEN);
+  }
+
+  const quantityValue = input.quantity;
+  const quantity = typeof quantityValue === "number" &&
+      Number.isFinite(quantityValue)
+    ? quantityValue
+    : 1;
+  const now = new Date();
+
+  const created = await purchasingRequest.insertOne({
+    doc: {
+      title: String(doc.subject ?? ""),
+      description: String(doc.summary || doc.content || ""),
+      quantity,
+      status: "Draft",
+      currentStep: 0,
+      history: [
+        buildCorrespondenceHistoryEntry(actor, "created", {
+          details: { correspondenceId: normalizeId(doc._id) ?? undefined },
+        }),
+      ],
+      createdAt: now,
+      updatedAt: now,
+    },
+    relations: {
+      requester: {
+        _ids: requesterObjectId,
+        relatedRelations: { requests: true },
+      },
+      wareModel: {
+        _ids: wareModelObjectId,
+        relatedRelations: { purchasingRequests: true },
+      },
+      requestingUnit: {
+        _ids: requestingUnitObjectId,
+        relatedRelations: { purchaseRequests: true },
+      },
+      organization: {
+        _ids: organizationObjectId,
+        relatedRelations: { purchaseRequests: true },
+      },
+    },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  const createdId = normalizeId(created?._id);
+  if (!createdId) return created;
+
+  let snapshot: Record<string, unknown> | undefined;
+  try {
+    snapshot = await snapshotLinkedEntity("purchasingRequest", createdId);
+  } catch {
+    snapshot = undefined;
+  }
+
+  await createCorrespondenceLinkRecord(actor, doc, {
+    entityType: "purchasingRequest",
+    entityId: createdId,
+    relation: "created_from",
+    autoCreated: true,
+    snapshot,
+    dedupe: false,
+  });
+
+  await correspondence.findOneAndUpdate({
+    filter: { _id: correspondenceObjectId },
+    update: {
+      $set: { updatedAt: now, lastActionAt: now },
+      $push: {
+        history: buildCorrespondenceHistoryEntry(actor, "linked", {
+          details: {
+            entityType: "purchasingRequest",
+            entityId: createdId,
+            autoCreated: true,
+          },
+        }),
+      },
+    },
+  });
+
+  const createdObjectId = toObjectId(createdId);
+  if (!createdObjectId) return created;
+
+  return await purchasingRequest.findOne({
+    filters: { _id: createdObjectId },
     ...(input.get ? { projection: input.get } : {}),
   });
 };
