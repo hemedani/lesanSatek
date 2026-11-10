@@ -11,6 +11,7 @@ import {
 import { evaluateCorrespondenceRules } from "../../utils/correspondenceRules.ts";
 import {
   notifyRoutingCreated,
+  notifySignatureRequested,
   notifyStatusChanged,
 } from "../../utils/correspondenceNotifications.ts";
 import {
@@ -152,6 +153,7 @@ type DbModels = {
   correspondence: DbModel;
   correspondenceCategory: DbModel;
   correspondenceTemplate: DbModel;
+  correspondenceSignature: DbModel;
   correspondenceRouting: DbModel;
   organization: DbModel;
   unit: DbModel;
@@ -3094,4 +3096,1648 @@ export const markOverdueRoutings = async (now?: Date): Promise<number> => {
   }
 
   return updated;
+};
+
+export type TemplateVariableInput = {
+  key: string;
+  label: string;
+  type?: string;
+  required?: boolean;
+  defaultValue?: string;
+  source?: string;
+};
+
+const TEMPLATE_MUTABLE_FIELDS = new Set([
+  "name",
+  "enName",
+  "description",
+  "subjectTemplate",
+  "bodyTemplate",
+  "direction",
+  "type",
+  "defaultPriority",
+  "defaultConfidentiality",
+  "variables",
+  "isActive",
+]);
+
+const CATEGORY_MUTABLE_FIELDS = new Set([
+  "name",
+  "enName",
+  "description",
+  "keywords",
+  "defaultPriority",
+  "defaultConfidentiality",
+  "isActive",
+]);
+
+const buildTemplateVariables = (
+  variables: TemplateVariableInput[] | undefined,
+): Record<string, unknown>[] =>
+  (variables ?? []).map((variable) =>
+    stripUndefined({
+      key: variable.key,
+      label: variable.label,
+      type: variable.type ?? "text",
+      required: variable.required ?? false,
+      defaultValue: variable.defaultValue,
+      source: variable.source,
+    })
+  );
+
+const assertOrganizationExists = async (
+  organizationId: string,
+): Promise<ObjectId> => {
+  const objectId = toObjectId(organizationId);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { organization } = await loadModels();
+  const found = await organization.findOne({
+    filters: { _id: objectId },
+    projection: { _id: 1 },
+  });
+
+  if (!found) throwError(FORBIDDEN);
+
+  return objectId;
+};
+
+const canReadOrganization = (
+  actor: CorrespondenceActor,
+  organizationId: string,
+): boolean => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return true;
+
+  if (activeRole.name === "OrgHead") {
+    return activeRole.scopeType === "organization" &&
+      normalizeId(activeRole.scopeId) === organizationId;
+  }
+
+  return userOrganizationIds(user).includes(organizationId);
+};
+
+const assertCanReadTemplateCategory = (
+  actor: CorrespondenceActor,
+  doc: Record<string, unknown> | null | undefined,
+): void => {
+  if (isScopeBypass(actor.activeRole, actor.user)) return;
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+
+  if (!organizationId || !canReadOrganization(actor, organizationId)) {
+    throwError(FORBIDDEN);
+  }
+};
+
+const assertCanManageTemplates = (
+  actor: CorrespondenceActor,
+  organizationId: string,
+): void => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return;
+
+  if (
+    activeRole.name === "OrgHead" &&
+    activeRole.scopeType === "organization" &&
+    normalizeId(activeRole.scopeId) === organizationId &&
+    hasFeature(
+      user as unknown as Parameters<typeof hasFeature>[0],
+      "canManageCorrespondenceTemplates",
+      activeRole,
+    )
+  ) {
+    return;
+  }
+
+  throwError(FORBIDDEN);
+};
+
+const templateCategoryReadCondition = (
+  actor: CorrespondenceActor,
+): Record<string, unknown> | null => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return null;
+
+  if (activeRole.name === "OrgHead") {
+    const objectId = toObjectId(activeRole.scopeId);
+    return {
+      "organization._id": objectId ?? { $in: [] },
+    };
+  }
+
+  const organizationIds = userOrganizationIds(user)
+    .map((id) => toObjectId(id))
+    .filter((id): id is ObjectId => id !== null);
+
+  return { "organization._id": { $in: organizationIds } };
+};
+
+const buildOrganizationSearchCondition = (
+  search: string | undefined,
+  fields: string[],
+): Record<string, unknown> | null => {
+  if (!search) return null;
+
+  return {
+    $or: fields.map((field) => ({
+      [field]: { $regex: search, $options: "i" },
+    })),
+  };
+};
+
+const combineConditions = (
+  conditions: Record<string, unknown>[],
+): Record<string, unknown> => {
+  if (conditions.length === 0) return {};
+  if (conditions.length === 1) return conditions[0];
+  return { $and: conditions };
+};
+
+export const addTemplate = async (
+  actor: CorrespondenceActor,
+  input: {
+    organizationId: string;
+    name: string;
+    enName?: string;
+    description?: string;
+    subjectTemplate: string;
+    bodyTemplate: string;
+    direction: string;
+    type?: string;
+    defaultPriority?: string;
+    defaultConfidentiality?: string;
+    variables?: TemplateVariableInput[];
+    categoryId?: string;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const organizationId = normalizeId(input.organizationId);
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+  const organizationObjectId = await assertOrganizationExists(organizationId);
+
+  const createdByObjectId = toObjectId(actor.user._id);
+  if (!createdByObjectId) return throwError(FORBIDDEN);
+
+  const models = await loadModels();
+  const relations: Record<string, unknown> = {
+    organization: {
+      _ids: organizationObjectId,
+      relatedRelations: { correspondenceTemplates: true },
+    },
+    createdBy: {
+      _ids: createdByObjectId,
+      relatedRelations: { createdCorrespondenceTemplates: true },
+    },
+  };
+
+  const categoryId = normalizeId(input.categoryId);
+  if (categoryId) {
+    await assertRelationTargetBelongsToOrganization(
+      models.correspondenceCategory,
+      categoryId,
+      organizationId,
+    );
+
+    const categoryObjectId = toObjectId(categoryId);
+    if (!categoryObjectId) return throwError(FORBIDDEN);
+
+    relations.category = {
+      _ids: categoryObjectId,
+      relatedRelations: { correspondenceTemplates: true },
+    };
+  }
+
+  const doc = stripUndefined({
+    name: input.name,
+    enName: input.enName,
+    description: input.description,
+    subjectTemplate: input.subjectTemplate,
+    bodyTemplate: input.bodyTemplate,
+    direction: input.direction,
+    type: input.type ?? "letter",
+    defaultPriority: input.defaultPriority ?? "Normal",
+    defaultConfidentiality: input.defaultConfidentiality ?? "Internal",
+    variables: buildTemplateVariables(input.variables),
+    isActive: true,
+    version: 1,
+  });
+
+  const created = await models.correspondenceTemplate.insertOne({
+    doc,
+    relations,
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  if (input.get || !created?._id) return created;
+
+  return await models.correspondenceTemplate.findOne({
+    filters: { _id: created._id },
+  });
+};
+
+export const getTemplate = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceTemplate } = await loadModels();
+  const doc = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  assertCanReadTemplateCategory(actor, doc);
+
+  if (!input.get) return doc;
+
+  return await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+    projection: input.get,
+  });
+};
+
+const visibleTemplates = async (
+  actor: CorrespondenceActor,
+  filter: {
+    organizationId?: string;
+    search?: string;
+    direction?: string;
+    isActive?: boolean;
+    categoryId?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions: Record<string, unknown>[] = [];
+
+  const organizationId = normalizeId(filter.organizationId);
+  if (organizationId) {
+    if (!canReadOrganization(actor, organizationId)) throwError(FORBIDDEN);
+
+    const objectId = toObjectId(organizationId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "organization._id": objectId });
+  } else {
+    const condition = templateCategoryReadCondition(actor);
+    if (condition) conditions.push(condition);
+  }
+
+  const searchCondition = buildOrganizationSearchCondition(filter.search, [
+    "name",
+    "enName",
+    "description",
+    "subjectTemplate",
+    "bodyTemplate",
+  ]);
+  if (searchCondition) conditions.push(searchCondition);
+
+  if (filter.direction !== undefined) {
+    conditions.push({ direction: filter.direction });
+  }
+
+  if (filter.isActive !== undefined) {
+    conditions.push({ isActive: filter.isActive });
+  }
+
+  const categoryId = normalizeId(filter.categoryId);
+  if (categoryId) {
+    const objectId = toObjectId(categoryId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "category._id": objectId });
+  }
+
+  const { correspondenceTemplate } = await loadModels();
+
+  return await correspondenceTemplate.aggregation({
+    pipeline: [
+      { $match: combineConditions(conditions) },
+      { $sort: { createdAt: -1, _id: -1 } },
+    ],
+  }).toArray();
+};
+
+export const listTemplates = async (
+  actor: CorrespondenceActor,
+  filter: {
+    organizationId?: string;
+    search?: string;
+    direction?: string;
+    isActive?: boolean;
+    categoryId?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<Record<string, unknown>[]> => {
+  const visible = await visibleTemplates(actor, filter);
+  const limit = filter.limit ?? 50;
+  const skip = limit * ((filter.page ?? 1) - 1);
+  const page = visible.slice(skip, skip + limit);
+
+  if (!filter.get || page.length === 0) return page;
+
+  const ids = page
+    .map((doc) => doc._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+  const { correspondenceTemplate } = await loadModels();
+
+  return await correspondenceTemplate.aggregation({
+    pipeline: [
+      { $match: { _id: { $in: ids } } },
+      { $sort: { createdAt: -1, _id: -1 } },
+    ],
+    projection: filter.get,
+  }).toArray();
+};
+
+export const countTemplates = async (
+  actor: CorrespondenceActor,
+  filter: {
+    organizationId?: string;
+    search?: string;
+    direction?: string;
+    isActive?: boolean;
+    categoryId?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<number> => (await visibleTemplates(actor, filter)).length;
+
+export const updateTemplate = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    fields: Record<string, unknown>;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceTemplate } = await loadModels();
+  const doc = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  const updateFields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input.fields ?? {})) {
+    if (value === undefined || !TEMPLATE_MUTABLE_FIELDS.has(key)) continue;
+
+    updateFields[key] = key === "variables"
+      ? buildTemplateVariables(value as TemplateVariableInput[])
+      : value;
+  }
+
+  await correspondenceTemplate.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: { $set: { ...updateFields, updatedAt: new Date() } },
+  });
+
+  return await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const updateTemplateRelations = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    categoryId?: string | null;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const models = await loadModels();
+  const { correspondenceTemplate } = models;
+  const doc = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  if (input.categoryId !== undefined) {
+    const categoryId = normalizeId(input.categoryId);
+
+    if (categoryId === null) {
+      await correspondenceTemplate.findOneAndUpdate({
+        filter: { _id: objectId },
+        update: { $unset: { category: "" } },
+      });
+    } else {
+      await assertRelationTargetBelongsToOrganization(
+        models.correspondenceCategory,
+        categoryId,
+        organizationId,
+      );
+
+      const categoryObjectId = toObjectId(categoryId);
+      if (!categoryObjectId) return throwError(FORBIDDEN);
+
+      await correspondenceTemplate.addRelation({
+        filters: { _id: objectId },
+        relations: {
+          category: {
+            _ids: categoryObjectId,
+            relatedRelations: { correspondenceTemplates: true },
+          },
+        },
+        replace: true,
+      });
+    }
+  }
+
+  await correspondenceTemplate.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: { $set: { updatedAt: new Date() } },
+  });
+
+  return await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const removeTemplate = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; hardCascade?: boolean },
+): Promise<unknown> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceTemplate } = await loadModels();
+  const doc = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  return await correspondenceTemplate.deleteOne({
+    filter: { _id: objectId },
+    hardCascade: input.hardCascade || false,
+  });
+};
+
+const renderTemplateText = (
+  template: unknown,
+  variables: TemplateVariableInput[],
+  values: Record<string, string>,
+  usedVariables: Set<string>,
+): string => {
+  if (typeof template !== "string") return "";
+
+  const declared = new Map(
+    variables.map((variable) => [variable.key, variable]),
+  );
+
+  return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (match, rawKey) => {
+    const key = String(rawKey).trim();
+    if (!key) return match;
+
+    if (Object.prototype.hasOwnProperty.call(values, key)) {
+      const value = values[key];
+      if (value !== undefined && value !== null) {
+        usedVariables.add(key);
+        return String(value);
+      }
+    }
+
+    const defaultValue = declared.get(key)?.defaultValue;
+    if (defaultValue !== undefined && defaultValue !== null) {
+      usedVariables.add(key);
+      return String(defaultValue);
+    }
+
+    return match;
+  });
+};
+
+export const renderTemplatePreview = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    values?: Record<string, string>;
+    get?: Record<string, unknown>;
+  },
+): Promise<
+  { subject: string; body: string; missing: string[]; usedVariables: string[] }
+> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceTemplate } = await loadModels();
+  const doc = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  assertCanReadTemplateCategory(actor, doc);
+
+  const values = input.values ?? {};
+  const variables = (doc?.variables ?? []) as TemplateVariableInput[];
+  const usedVariables = new Set<string>();
+  const subject = renderTemplateText(
+    doc?.subjectTemplate,
+    variables,
+    values,
+    usedVariables,
+  );
+  const body = renderTemplateText(
+    doc?.bodyTemplate,
+    variables,
+    values,
+    usedVariables,
+  );
+
+  const missing: string[] = [];
+  for (const variable of variables) {
+    if (!variable.required) continue;
+
+    const provided = Object.prototype.hasOwnProperty.call(values, variable.key)
+      ? values[variable.key]
+      : undefined;
+    const defaultValue = variable.defaultValue;
+
+    if (
+      (provided === undefined || provided === null) &&
+      (defaultValue === undefined || defaultValue === null)
+    ) {
+      missing.push(variable.key);
+    }
+  }
+
+  return {
+    subject,
+    body,
+    missing,
+    usedVariables: [...usedVariables],
+  };
+};
+
+export const duplicateTemplate = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; name?: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const models = await loadModels();
+  const { correspondenceTemplate } = models;
+  const source = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!source) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (source.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  const organizationObjectId = toObjectId(organizationId);
+  const createdByObjectId = toObjectId(actor.user._id);
+  if (!organizationObjectId || !createdByObjectId) return throwError(FORBIDDEN);
+
+  const relations: Record<string, unknown> = {
+    organization: {
+      _ids: organizationObjectId,
+      relatedRelations: { correspondenceTemplates: true },
+    },
+    createdBy: {
+      _ids: createdByObjectId,
+      relatedRelations: { createdCorrespondenceTemplates: true },
+    },
+  };
+
+  const categoryId = normalizeId(
+    (source.category as { _id?: unknown } | null)?._id,
+  );
+  if (categoryId) {
+    const categoryObjectId = toObjectId(categoryId);
+    if (categoryObjectId) {
+      relations.category = {
+        _ids: categoryObjectId,
+        relatedRelations: { correspondenceTemplates: true },
+      };
+    }
+  }
+
+  const doc = stripUndefined({
+    name: input.name ?? `${String(source.name)} (Copy)`,
+    enName: source.enName,
+    description: source.description,
+    subjectTemplate: source.subjectTemplate,
+    bodyTemplate: source.bodyTemplate,
+    direction: source.direction,
+    type: source.type,
+    defaultPriority: source.defaultPriority,
+    defaultConfidentiality: source.defaultConfidentiality,
+    variables: source.variables ?? [],
+    isActive: false,
+    version: 1,
+  });
+
+  const created = await correspondenceTemplate.insertOne({
+    doc,
+    relations,
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  if (input.get || !created?._id) return created;
+
+  return await correspondenceTemplate.findOne({
+    filters: { _id: created._id },
+  });
+};
+
+export const activateTemplate = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; active?: boolean; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceTemplate } = await loadModels();
+  const doc = await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  await correspondenceTemplate.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: {
+        isActive: input.active ?? true,
+        updatedAt: new Date(),
+      },
+    },
+  });
+
+  return await correspondenceTemplate.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const addCategory = async (
+  actor: CorrespondenceActor,
+  input: {
+    organizationId: string;
+    name: string;
+    enName?: string;
+    description?: string;
+    keywords?: string[];
+    defaultPriority?: string;
+    defaultConfidentiality?: string;
+    parentCategoryId?: string;
+    defaultAssigneeUnitId?: string;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const organizationId = normalizeId(input.organizationId);
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+  const organizationObjectId = await assertOrganizationExists(organizationId);
+
+  const createdByObjectId = toObjectId(actor.user._id);
+  if (!createdByObjectId) return throwError(FORBIDDEN);
+
+  const models = await loadModels();
+  const relations: Record<string, unknown> = {
+    organization: {
+      _ids: organizationObjectId,
+      relatedRelations: { correspondenceCategories: true },
+    },
+    createdBy: {
+      _ids: createdByObjectId,
+      relatedRelations: { createdCorrespondenceCategories: true },
+    },
+  };
+
+  const parentCategoryId = normalizeId(input.parentCategoryId);
+  if (parentCategoryId) {
+    await assertRelationTargetBelongsToOrganization(
+      models.correspondenceCategory,
+      parentCategoryId,
+      organizationId,
+    );
+
+    const parentObjectId = toObjectId(parentCategoryId);
+    if (!parentObjectId) return throwError(FORBIDDEN);
+
+    relations.parentCategory = {
+      _ids: parentObjectId,
+      relatedRelations: { subCategories: true },
+    };
+  }
+
+  const defaultAssigneeUnitId = normalizeId(input.defaultAssigneeUnitId);
+  if (defaultAssigneeUnitId) {
+    await assertUnitsBelongToOrganization(organizationId, [
+      defaultAssigneeUnitId,
+    ]);
+
+    const unitObjectId = toObjectId(defaultAssigneeUnitId);
+    if (!unitObjectId) return throwError(FORBIDDEN);
+
+    relations.defaultAssigneeUnit = {
+      _ids: unitObjectId,
+      relatedRelations: { defaultCorrespondenceCategories: true },
+    };
+  }
+
+  const doc = stripUndefined({
+    name: input.name,
+    enName: input.enName,
+    description: input.description,
+    keywords: input.keywords ?? [],
+    defaultPriority: input.defaultPriority ?? "Normal",
+    defaultConfidentiality: input.defaultConfidentiality ?? "Internal",
+    isActive: true,
+  });
+
+  const created = await models.correspondenceCategory.insertOne({
+    doc,
+    relations,
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  if (input.get || !created?._id) return created;
+
+  return await models.correspondenceCategory.findOne({
+    filters: { _id: created._id },
+  });
+};
+
+export const getCategory = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceCategory } = await loadModels();
+  const doc = await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+  });
+
+  assertCanReadTemplateCategory(actor, doc);
+
+  if (!input.get) return doc;
+
+  return await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+    projection: input.get,
+  });
+};
+
+const visibleCategories = async (
+  actor: CorrespondenceActor,
+  filter: {
+    organizationId?: string;
+    search?: string;
+    isActive?: boolean;
+    parentCategoryId?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions: Record<string, unknown>[] = [];
+
+  const organizationId = normalizeId(filter.organizationId);
+  if (organizationId) {
+    if (!canReadOrganization(actor, organizationId)) throwError(FORBIDDEN);
+
+    const objectId = toObjectId(organizationId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "organization._id": objectId });
+  } else {
+    const condition = templateCategoryReadCondition(actor);
+    if (condition) conditions.push(condition);
+  }
+
+  const searchCondition = buildOrganizationSearchCondition(filter.search, [
+    "name",
+    "enName",
+    "description",
+  ]);
+  if (searchCondition) conditions.push(searchCondition);
+
+  if (filter.isActive !== undefined) {
+    conditions.push({ isActive: filter.isActive });
+  }
+
+  const parentCategoryId = normalizeId(filter.parentCategoryId);
+  if (parentCategoryId) {
+    const objectId = toObjectId(parentCategoryId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "parentCategory._id": objectId });
+  }
+
+  const { correspondenceCategory } = await loadModels();
+
+  return await correspondenceCategory.aggregation({
+    pipeline: [
+      { $match: combineConditions(conditions) },
+      { $sort: { createdAt: -1, _id: -1 } },
+    ],
+  }).toArray();
+};
+
+export const listCategories = async (
+  actor: CorrespondenceActor,
+  filter: {
+    organizationId?: string;
+    search?: string;
+    isActive?: boolean;
+    parentCategoryId?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<Record<string, unknown>[]> => {
+  const visible = await visibleCategories(actor, filter);
+  const limit = filter.limit ?? 50;
+  const skip = limit * ((filter.page ?? 1) - 1);
+  const page = visible.slice(skip, skip + limit);
+
+  if (!filter.get || page.length === 0) return page;
+
+  const ids = page
+    .map((doc) => doc._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+  const { correspondenceCategory } = await loadModels();
+
+  return await correspondenceCategory.aggregation({
+    pipeline: [
+      { $match: { _id: { $in: ids } } },
+      { $sort: { createdAt: -1, _id: -1 } },
+    ],
+    projection: filter.get,
+  }).toArray();
+};
+
+export const countCategories = async (
+  actor: CorrespondenceActor,
+  filter: {
+    organizationId?: string;
+    search?: string;
+    isActive?: boolean;
+    parentCategoryId?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<number> => (await visibleCategories(actor, filter)).length;
+
+export const updateCategory = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    fields: Record<string, unknown>;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceCategory } = await loadModels();
+  const doc = await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  const updateFields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input.fields ?? {})) {
+    if (value === undefined || !CATEGORY_MUTABLE_FIELDS.has(key)) continue;
+    updateFields[key] = value;
+  }
+
+  await correspondenceCategory.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: { $set: { ...updateFields, updatedAt: new Date() } },
+  });
+
+  return await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const updateCategoryRelations = async (
+  actor: CorrespondenceActor,
+  input: {
+    _id: string;
+    parentCategoryId?: string | null;
+    defaultAssigneeUnitId?: string | null;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const models = await loadModels();
+  const { correspondenceCategory } = models;
+  const doc = await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  if (input.parentCategoryId !== undefined) {
+    const parentCategoryId = normalizeId(input.parentCategoryId);
+
+    if (parentCategoryId === null) {
+      await correspondenceCategory.findOneAndUpdate({
+        filter: { _id: objectId },
+        update: { $unset: { parentCategory: "" } },
+      });
+    } else {
+      if (parentCategoryId === normalizeId(input._id)) {
+        throwError("A category cannot be its own parent");
+      }
+
+      await assertRelationTargetBelongsToOrganization(
+        models.correspondenceCategory,
+        parentCategoryId,
+        organizationId,
+      );
+
+      const parentObjectId = toObjectId(parentCategoryId);
+      if (!parentObjectId) return throwError(FORBIDDEN);
+
+      await correspondenceCategory.addRelation({
+        filters: { _id: objectId },
+        relations: {
+          parentCategory: {
+            _ids: parentObjectId,
+            relatedRelations: { subCategories: true },
+          },
+        },
+        replace: true,
+      });
+    }
+  }
+
+  if (input.defaultAssigneeUnitId !== undefined) {
+    const unitId = normalizeId(input.defaultAssigneeUnitId);
+
+    if (unitId === null) {
+      await correspondenceCategory.findOneAndUpdate({
+        filter: { _id: objectId },
+        update: { $unset: { defaultAssigneeUnit: "" } },
+      });
+    } else {
+      await assertUnitsBelongToOrganization(organizationId, [unitId]);
+
+      const unitObjectId = toObjectId(unitId);
+      if (!unitObjectId) return throwError(FORBIDDEN);
+
+      await correspondenceCategory.addRelation({
+        filters: { _id: objectId },
+        relations: {
+          defaultAssigneeUnit: {
+            _ids: unitObjectId,
+            relatedRelations: { defaultCorrespondenceCategories: true },
+          },
+        },
+        replace: true,
+      });
+    }
+  }
+
+  await correspondenceCategory.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: { $set: { updatedAt: new Date() } },
+  });
+
+  return await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const removeCategory = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; hardCascade?: boolean },
+): Promise<unknown> => {
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceCategory } = await loadModels();
+  const doc = await correspondenceCategory.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+  if (!organizationId) return throwError(FORBIDDEN);
+
+  assertCanManageTemplates(actor, organizationId);
+
+  return await correspondenceCategory.deleteOne({
+    filter: { _id: objectId },
+    hardCascade: input.hardCascade || false,
+  });
+};
+
+const signatureEmbeddedId = (value: unknown): string | null =>
+  normalizeId((value as { _id?: unknown } | null)?._id);
+
+const loadSignatureRaw = async (
+  id: string,
+): Promise<Record<string, unknown>> => {
+  const objectId = toObjectId(id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceSignature } = await loadModels();
+  const doc = await correspondenceSignature.findOne({
+    filters: { _id: objectId },
+  });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  return doc;
+};
+
+const loadSignatureCorrespondence = async (
+  signature: Record<string, unknown>,
+): Promise<Record<string, unknown>> => {
+  const correspondenceId = signatureEmbeddedId(signature.correspondence);
+  const objectId = toObjectId(correspondenceId);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondence } = await loadModels();
+  const doc = await correspondence.findOne({ filters: { _id: objectId } });
+
+  if (!doc) return throwError(FORBIDDEN);
+
+  return doc;
+};
+
+const signatureReadable = (
+  actor: CorrespondenceActor,
+  signature: Record<string, unknown>,
+  correspondenceDoc: Record<string, unknown>,
+): boolean => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return true;
+
+  const userId = normalizeId(user._id);
+  if (userId !== null && userId === signatureEmbeddedId(signature.user)) {
+    return true;
+  }
+
+  return isCorrespondenceParticipant(
+    correspondenceDoc as CorrespondenceScopeDoc,
+    userId,
+    userUnitIds(user),
+  );
+};
+
+const assertSignatureReadable = (
+  actor: CorrespondenceActor,
+  signature: Record<string, unknown>,
+  correspondenceDoc: Record<string, unknown>,
+): void => {
+  if (!signatureReadable(actor, signature, correspondenceDoc)) {
+    throwError(FORBIDDEN);
+  }
+};
+
+const maxSignatureOrder = async (
+  correspondenceId: string,
+): Promise<number> => {
+  const objectId = toObjectId(correspondenceId);
+  if (!objectId) return 0;
+
+  const { correspondenceSignature } = await loadModels();
+  const rows = await correspondenceSignature.aggregation({
+    pipeline: [
+      { $match: { "correspondence._id": objectId } },
+      { $sort: { order: -1 } },
+      { $limit: 1 },
+    ],
+  }).toArray();
+
+  return rows.length === 0 ? 0 : Number(rows[0].order) || 0;
+};
+
+const assertSignatureActor = (
+  actor: CorrespondenceActor,
+  signature: Record<string, unknown>,
+  correspondenceDoc: Record<string, unknown>,
+): void => {
+  const { activeRole, user } = actor;
+
+  if (isScopeBypass(activeRole, user)) return;
+
+  const userId = normalizeId(user._id);
+  if (userId === null || userId !== signatureEmbeddedId(signature.user)) {
+    throwError(FORBIDDEN);
+  }
+
+  if (activeRole.name === "OrgHead" || activeRole.name === "UnitHead") {
+    assertCanWriteCorrespondence(
+      activeRole,
+      user,
+      correspondenceDoc as CorrespondenceScopeDoc,
+    );
+  }
+
+  void assertCorrespondenceConfidentiality(
+    activeRole,
+    user,
+    correspondenceDoc as CorrespondenceScopeDoc,
+  );
+};
+
+const safeNotifySignatureRequested = async (
+  signatureId: string,
+): Promise<void> => {
+  try {
+    await notifySignatureRequested(signatureId);
+  } catch {
+    // Signature notifications must never fail signature creation.
+  }
+};
+
+const maybeMoveToPendingSignature = async (
+  actor: CorrespondenceActor,
+  correspondenceDoc: Record<string, unknown>,
+  signatureId: string,
+): Promise<void> => {
+  const previousStatus = String(correspondenceDoc.status);
+  const direction = correspondenceDirection(correspondenceDoc);
+
+  if (
+    previousStatus !== "Registered" && previousStatus !== "InProgress"
+  ) {
+    return;
+  }
+
+  if (
+    !canTransition(
+      previousStatus as CorrespondenceStatus,
+      "PendingSignature",
+      direction,
+    )
+  ) {
+    return;
+  }
+
+  await commitLifecycleUpdate(
+    actor,
+    normalizeId(correspondenceDoc._id) ?? "",
+    { status: "PendingSignature" },
+    "signature_requested",
+    { signatureId },
+  );
+
+  await safeNotifyStatusChanged(
+    normalizeId(correspondenceDoc._id) ?? "",
+    previousStatus,
+    "PendingSignature",
+  );
+};
+
+export const addSignature = async (
+  actor: CorrespondenceActor,
+  input: {
+    correspondenceId: string;
+    userId: string;
+    role?: string;
+    order?: number;
+    unitId?: string;
+    comment?: string;
+    get?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown> | null> => {
+  const correspondenceDoc = await loadCorrespondenceForActor(
+    actor,
+    input.correspondenceId,
+  );
+
+  assertCanWriteCorrespondence(
+    actor.activeRole,
+    actor.user,
+    correspondenceDoc as CorrespondenceScopeDoc,
+  );
+
+  const organizationId = correspondenceOrganizationId(correspondenceDoc);
+  const correspondenceObjectId = toObjectId(input.correspondenceId);
+  if (!correspondenceObjectId) return throwError(FORBIDDEN);
+
+  const userId = normalizeId(input.userId);
+  const userObjectId = toObjectId(userId);
+  if (!userId || !userObjectId) return throwError(FORBIDDEN);
+
+  await assertUserBelongsToOrganization(userId, organizationId);
+
+  const relations: Record<string, unknown> = {
+    correspondence: {
+      _ids: correspondenceObjectId,
+      relatedRelations: { signatures: true },
+    },
+    user: {
+      _ids: userObjectId,
+      relatedRelations: { correspondenceSignatures: true },
+    },
+  };
+
+  const unitId = normalizeId(input.unitId);
+  if (unitId) {
+    await assertUnitsBelongToOrganization(organizationId, [unitId]);
+
+    const unitObjectId = toObjectId(unitId);
+    if (!unitObjectId) return throwError(FORBIDDEN);
+
+    relations.unit = {
+      _ids: unitObjectId,
+      relatedRelations: { correspondenceSignatures: true },
+    };
+  }
+
+  const order = input.order ??
+    (await maxSignatureOrder(input.correspondenceId)) + 1;
+
+  const doc = stripUndefined({
+    role: input.role ?? "signer",
+    status: "pending",
+    order,
+    comment: input.comment,
+  });
+
+  const { correspondenceSignature } = await loadModels();
+  const created = await correspondenceSignature.insertOne({
+    doc,
+    relations,
+    ...(input.get ? { projection: input.get } : {}),
+  });
+
+  const signatureId = normalizeId(created?._id);
+  if (signatureId) {
+    await safeNotifySignatureRequested(signatureId);
+    await maybeMoveToPendingSignature(actor, correspondenceDoc, signatureId);
+  }
+
+  if (input.get || !created?._id) return created;
+
+  return await correspondenceSignature.findOne({
+    filters: { _id: created._id },
+  });
+};
+
+export const getSignature = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const signature = await loadSignatureRaw(input._id);
+  const correspondenceDoc = await loadSignatureCorrespondence(signature);
+
+  assertSignatureReadable(actor, signature, correspondenceDoc);
+
+  if (!input.get) return signature;
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondenceSignature } = await loadModels();
+  return await correspondenceSignature.findOne({
+    filters: { _id: objectId },
+    projection: input.get,
+  });
+};
+
+const visibleSignatures = async (
+  actor: CorrespondenceActor,
+  filter: {
+    correspondenceId?: string;
+    status?: string | string[];
+    role?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<Record<string, unknown>[]> => {
+  const conditions: Record<string, unknown>[] = [];
+
+  const correspondenceId = normalizeId(filter.correspondenceId);
+  if (correspondenceId) {
+    const objectId = toObjectId(correspondenceId);
+    if (!objectId) throwError(FORBIDDEN);
+    conditions.push({ "correspondence._id": objectId });
+  }
+
+  if (filter.status !== undefined) {
+    conditions.push({
+      status: Array.isArray(filter.status)
+        ? { $in: filter.status }
+        : filter.status,
+    });
+  }
+
+  if (filter.role !== undefined) conditions.push({ role: filter.role });
+
+  const { correspondenceSignature } = await loadModels();
+  const rows = await correspondenceSignature.aggregation({
+    pipeline: [
+      { $match: combineConditions(conditions) },
+      { $sort: { order: 1, _id: 1 } },
+    ],
+  }).toArray();
+
+  const correspondenceCache = new Map<string, Record<string, unknown> | null>();
+  const visible: Record<string, unknown>[] = [];
+
+  for (const row of rows) {
+    const rowCorrespondenceId = signatureEmbeddedId(row.correspondence);
+    if (!rowCorrespondenceId) continue;
+
+    let correspondenceDoc = correspondenceCache.get(rowCorrespondenceId);
+    if (correspondenceDoc === undefined) {
+      try {
+        correspondenceDoc = await loadSignatureCorrespondence(row);
+      } catch {
+        correspondenceDoc = null;
+      }
+      correspondenceCache.set(rowCorrespondenceId, correspondenceDoc);
+    }
+
+    if (
+      correspondenceDoc &&
+      signatureReadable(actor, row, correspondenceDoc)
+    ) {
+      visible.push(row);
+    }
+  }
+
+  return visible;
+};
+
+export const listSignatures = async (
+  actor: CorrespondenceActor,
+  filter: {
+    correspondenceId?: string;
+    status?: string | string[];
+    role?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<Record<string, unknown>[]> => {
+  const visible = await visibleSignatures(actor, filter);
+  const limit = filter.limit ?? 50;
+  const skip = limit * ((filter.page ?? 1) - 1);
+  const page = visible.slice(skip, skip + limit);
+
+  if (!filter.get || page.length === 0) return page;
+
+  const ids = page
+    .map((doc) => doc._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+  const { correspondenceSignature } = await loadModels();
+
+  return await correspondenceSignature.aggregation({
+    pipeline: [
+      { $match: { _id: { $in: ids } } },
+      { $sort: { order: 1, _id: 1 } },
+    ],
+    projection: filter.get,
+  }).toArray();
+};
+
+export const countSignatures = async (
+  actor: CorrespondenceActor,
+  filter: {
+    correspondenceId?: string;
+    status?: string | string[];
+    role?: string;
+    page?: number;
+    limit?: number;
+    get?: Record<string, unknown>;
+  } = {},
+): Promise<number> => (await visibleSignatures(actor, filter)).length;
+
+const signatureHash = async (
+  correspondenceId: string,
+  content: unknown,
+  userId: string,
+  signedAt: Date,
+): Promise<string> => {
+  const input = `${correspondenceId}:${
+    String(content ?? "")
+  }:${userId}:${signedAt.toISOString()}`;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(input),
+  );
+
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+};
+
+const allSignaturesSigned = async (
+  correspondenceId: string,
+): Promise<boolean> => {
+  const objectId = toObjectId(correspondenceId);
+  if (!objectId) return false;
+
+  const { correspondenceSignature } = await loadModels();
+  const rows = await correspondenceSignature.aggregation({
+    pipeline: [{ $match: { "correspondence._id": objectId } }],
+  }).toArray();
+
+  return rows.length > 0 && rows.every((row) => row.status === "signed");
+};
+
+export const signCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; comment?: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const signature = await loadSignatureRaw(input._id);
+  const correspondenceDoc = await loadSignatureCorrespondence(signature);
+
+  assertSignatureActor(actor, signature, correspondenceDoc);
+
+  const correspondenceId = normalizeId(correspondenceDoc._id);
+  const userId = signatureEmbeddedId(signature.user);
+  if (!correspondenceId || !userId) return throwError(FORBIDDEN);
+
+  const now = new Date();
+  const hash = await signatureHash(
+    correspondenceId,
+    correspondenceDoc.content,
+    userId,
+    now,
+  );
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const { correspondence, correspondenceSignature } = await loadModels();
+  await correspondenceSignature.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: stripUndefined({
+        status: "signed",
+        signedAt: now,
+        signatureHash: hash,
+        comment: input.comment,
+        updatedAt: now,
+      }),
+    },
+    projection: input.get,
+  });
+
+  const currentStatus = String(correspondenceDoc.status);
+  const direction = correspondenceDirection(correspondenceDoc);
+
+  if (
+    await allSignaturesSigned(correspondenceId) &&
+    canTransition(
+      currentStatus as CorrespondenceStatus,
+      "Approved",
+      direction,
+    )
+  ) {
+    await commitLifecycleUpdate(
+      actor,
+      correspondenceId,
+      { status: "Approved", approvedAt: now },
+      "signed",
+      { signatureId: input._id },
+    );
+
+    await safeNotifyStatusChanged(correspondenceId, currentStatus, "Approved");
+  }
+
+  void correspondence;
+
+  return await correspondenceSignature.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
+};
+
+export const rejectSignature = async (
+  actor: CorrespondenceActor,
+  input: { _id: string; comment?: string; get?: Record<string, unknown> },
+): Promise<Record<string, unknown> | null> => {
+  const signature = await loadSignatureRaw(input._id);
+  const correspondenceDoc = await loadSignatureCorrespondence(signature);
+
+  assertSignatureActor(actor, signature, correspondenceDoc);
+
+  const objectId = toObjectId(input._id);
+  if (!objectId) return throwError(FORBIDDEN);
+
+  const now = new Date();
+  const { correspondenceSignature } = await loadModels();
+  await correspondenceSignature.findOneAndUpdate({
+    filter: { _id: objectId },
+    update: {
+      $set: stripUndefined({
+        status: "rejected",
+        comment: input.comment,
+        updatedAt: now,
+      }),
+    },
+    projection: input.get,
+  });
+
+  const correspondenceId = normalizeId(correspondenceDoc._id);
+  const currentStatus = String(correspondenceDoc.status);
+  const direction = correspondenceDirection(correspondenceDoc);
+
+  if (
+    correspondenceId &&
+    canTransition(currentStatus as CorrespondenceStatus, "Rejected", direction)
+  ) {
+    await commitLifecycleUpdate(
+      actor,
+      correspondenceId,
+      { status: "Rejected" },
+      "signature_rejected",
+      stripUndefined({
+        signatureId: input._id,
+        comment: input.comment,
+      }),
+    );
+
+    await safeNotifyStatusChanged(correspondenceId, currentStatus, "Rejected");
+  }
+
+  return await correspondenceSignature.findOne({
+    filters: { _id: objectId },
+    ...(input.get ? { projection: input.get } : {}),
+  });
 };
