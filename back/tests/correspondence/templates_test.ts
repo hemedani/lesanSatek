@@ -668,6 +668,43 @@ Deno.test("correspondence templates, categories, signatures (integration)", asyn
     );
 
     await t.step(
+      "secret correspondence signatures are hidden from unit participants",
+      async () => {
+        const draft = await createCorrespondence(authorActor, {
+          organizationId: organizationA,
+          direction: "incoming",
+          subject: "Secret signature",
+          content: "Secret signature content",
+          confidentiality: "Secret",
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+        }) as Doc;
+        const correspondenceId = idOf(draft);
+        await registerCorrespondence(authorActor, { _id: correspondenceId });
+
+        const signature = await addSignature(managerActor, {
+          correspondenceId,
+          userId: idOf(authorDoc),
+        }) as Doc;
+
+        await assertRejects(
+          async () =>
+            await getSignature(plainEmployeeActor, { _id: idOf(signature) }),
+          Error,
+        );
+        assertEquals(
+          await listSignatures(plainEmployeeActor, { correspondenceId }),
+          [],
+        );
+
+        const asSigner = await getSignature(authorActor, {
+          _id: idOf(signature),
+        });
+        assertEquals(idOf(asSigner), idOf(signature));
+      },
+    );
+
+    await t.step(
       "only the designated user can sign or reject a signature",
       async () => {
         const correspondenceId = await createRegistered("Designated signer");

@@ -4241,11 +4241,11 @@ const loadSignatureCorrespondence = async (
   return doc;
 };
 
-const signatureReadable = (
+const signatureReadable = async (
   actor: CorrespondenceActor,
   signature: Record<string, unknown>,
   correspondenceDoc: Record<string, unknown>,
-): boolean => {
+): Promise<boolean> => {
   const { activeRole, user } = actor;
 
   if (isScopeBypass(activeRole, user)) return true;
@@ -4255,19 +4255,29 @@ const signatureReadable = (
     return true;
   }
 
-  return isCorrespondenceParticipant(
+  if (
+    !isCorrespondenceParticipant(
+      correspondenceDoc as CorrespondenceScopeDoc,
+      userId,
+      userUnitIds(user),
+    )
+  ) {
+    return false;
+  }
+
+  return await correspondenceConfidentialityMatch(
+    activeRole,
+    user,
     correspondenceDoc as CorrespondenceScopeDoc,
-    userId,
-    userUnitIds(user),
   );
 };
 
-const assertSignatureReadable = (
+const assertSignatureReadable = async (
   actor: CorrespondenceActor,
   signature: Record<string, unknown>,
   correspondenceDoc: Record<string, unknown>,
-): void => {
-  if (!signatureReadable(actor, signature, correspondenceDoc)) {
+): Promise<void> => {
+  if (!(await signatureReadable(actor, signature, correspondenceDoc))) {
     throwError(FORBIDDEN);
   }
 };
@@ -4290,11 +4300,11 @@ const maxSignatureOrder = async (
   return rows.length === 0 ? 0 : Number(rows[0].order) || 0;
 };
 
-const assertSignatureActor = (
+const assertSignatureActor = async (
   actor: CorrespondenceActor,
   signature: Record<string, unknown>,
   correspondenceDoc: Record<string, unknown>,
-): void => {
+): Promise<void> => {
   const { activeRole, user } = actor;
 
   if (isScopeBypass(activeRole, user)) return;
@@ -4312,7 +4322,7 @@ const assertSignatureActor = (
     );
   }
 
-  void assertCorrespondenceConfidentiality(
+  await assertCorrespondenceConfidentiality(
     activeRole,
     user,
     correspondenceDoc as CorrespondenceScopeDoc,
@@ -4462,7 +4472,7 @@ export const getSignature = async (
   const signature = await loadSignatureRaw(input._id);
   const correspondenceDoc = await loadSignatureCorrespondence(signature);
 
-  assertSignatureReadable(actor, signature, correspondenceDoc);
+  await assertSignatureReadable(actor, signature, correspondenceDoc);
 
   if (!input.get) return signature;
 
@@ -4533,7 +4543,7 @@ const visibleSignatures = async (
 
     if (
       correspondenceDoc &&
-      signatureReadable(actor, row, correspondenceDoc)
+      await signatureReadable(actor, row, correspondenceDoc)
     ) {
       visible.push(row);
     }
@@ -4626,7 +4636,7 @@ export const signCorrespondence = async (
   const signature = await loadSignatureRaw(input._id);
   const correspondenceDoc = await loadSignatureCorrespondence(signature);
 
-  assertSignatureActor(actor, signature, correspondenceDoc);
+  await assertSignatureActor(actor, signature, correspondenceDoc);
 
   const correspondenceId = normalizeId(correspondenceDoc._id);
   const userId = signatureEmbeddedId(signature.user);
@@ -4695,7 +4705,7 @@ export const rejectSignature = async (
   const signature = await loadSignatureRaw(input._id);
   const correspondenceDoc = await loadSignatureCorrespondence(signature);
 
-  assertSignatureActor(actor, signature, correspondenceDoc);
+  await assertSignatureActor(actor, signature, correspondenceDoc);
 
   const objectId = toObjectId(input._id);
   if (!objectId) return throwError(FORBIDDEN);
