@@ -113,6 +113,7 @@ export type UpdateCorrespondenceRelationsInput = {
   tagIds?: string[];
   categoryId?: string | null;
   templateId?: string | null;
+  replyToId?: string | null;
 };
 
 export type RemoveCorrespondenceInput = {
@@ -141,8 +142,11 @@ type DbModel = {
 
 type DbModels = {
   correspondence: DbModel;
+  correspondenceCategory: DbModel;
+  correspondenceTemplate: DbModel;
   organization: DbModel;
   unit: DbModel;
+  user: DbModel;
 };
 
 const loadModels = async (): Promise<DbModels> =>
@@ -273,6 +277,60 @@ const assertUnitsBelongToOrganization = async (
   }
 };
 
+const assertUserBelongsToOrganization = async (
+  userId: string,
+  organizationId: string,
+): Promise<void> => {
+  const objectId = toObjectId(userId);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const { user } = await loadModels();
+  const target = await user.findOne({
+    filters: { _id: objectId },
+    projection: {
+      organizations: { _id: 1 },
+      units: { _id: 1, organization: { _id: 1 } },
+    },
+  }) as {
+    organizations?: { _id?: unknown }[];
+    units?: { organization?: { _id?: unknown } | null }[];
+  } | null;
+
+  if (!target) return throwError(FORBIDDEN);
+
+  const organizationIds = new Set<string>();
+
+  for (const organization of target.organizations ?? []) {
+    const id = normalizeId(organization?._id);
+    if (id !== null) organizationIds.add(id);
+  }
+
+  for (const unit of target.units ?? []) {
+    const id = normalizeId(unit?.organization?._id);
+    if (id !== null) organizationIds.add(id);
+  }
+
+  if (!organizationIds.has(organizationId)) throwError(FORBIDDEN);
+};
+
+const assertRelationTargetBelongsToOrganization = async (
+  model: DbModel,
+  targetId: string,
+  organizationId: string,
+): Promise<void> => {
+  const objectId = toObjectId(targetId);
+  if (!objectId) throwError(FORBIDDEN);
+
+  const target = await model.findOne({
+    filters: { _id: objectId },
+    projection: { _id: 1, organization: { _id: 1 } },
+  }) as { organization?: { _id?: unknown } | null } | null;
+
+  if (!target || normalizeId(target.organization?._id) !== organizationId) {
+    throwError(FORBIDDEN);
+  }
+};
+
 export const assertCanCreateCorrespondence = async (
   actor: CorrespondenceActor,
   organizationId: string,
@@ -385,14 +443,17 @@ const assertManualNumberAvailable = async (
   }
 };
 
-const buildRelations = (
+const buildRelations = async (
   actor: CorrespondenceActor,
   input: CorrespondenceRelationInput,
-): Record<string, unknown> => {
+): Promise<Record<string, unknown>> => {
   const organizationObjectId = toObjectId(input.organizationId);
   const createdByObjectId = toObjectId(actor.user._id);
 
   if (!organizationObjectId || !createdByObjectId) throwError(FORBIDDEN);
+
+  const organizationId = normalizeId(input.organizationId);
+  if (!organizationId) return throwError(FORBIDDEN);
 
   const relations: Record<string, unknown> = {
     organization: {
@@ -418,9 +479,47 @@ const buildRelations = (
     [input.replyToId, "replyTo", "replies"],
   ];
 
+  const models = await loadModels();
+
   for (const [id, relation, reverse] of singleRelations) {
-    const objectId = toObjectId(id);
-    if (!objectId) continue;
+    const idValue = normalizeId(id);
+    if (idValue === null) continue;
+
+    const objectId = toObjectId(idValue);
+    if (!objectId) return throwError(FORBIDDEN);
+
+    switch (relation) {
+      case "senderUnit":
+      case "ownerUnit":
+        await assertUnitsBelongToOrganization(organizationId, [idValue]);
+        break;
+      case "assignedTo":
+        await assertUserBelongsToOrganization(idValue, organizationId);
+        break;
+      case "category":
+        await assertRelationTargetBelongsToOrganization(
+          models.correspondenceCategory,
+          idValue,
+          organizationId,
+        );
+        break;
+      case "template":
+        await assertRelationTargetBelongsToOrganization(
+          models.correspondenceTemplate,
+          idValue,
+          organizationId,
+        );
+        break;
+      case "replyTo":
+        await assertRelationTargetBelongsToOrganization(
+          models.correspondence,
+          idValue,
+          organizationId,
+        );
+        break;
+      default:
+        break;
+    }
 
     relations[relation] = {
       _ids: objectId,
@@ -538,7 +637,7 @@ export const createCorrespondence = async (
     lastActionAt: now,
   });
 
-  const relations = buildRelations(actor, input);
+  const relations = await buildRelations(actor, input);
   const { correspondence } = await loadModels();
 
   let created: Record<string, unknown> | null;
@@ -807,7 +906,15 @@ export const updateCorrespondenceRelations = async (
   actor: CorrespondenceActor,
   input: UpdateCorrespondenceRelationsInput,
 ): Promise<Record<string, unknown> | null> => {
-  const { _id, get, attachmentIds, tagIds, categoryId, templateId } = input;
+  const {
+    _id,
+    get,
+    attachmentIds,
+    tagIds,
+    categoryId,
+    templateId,
+    replyToId,
+  } = input;
   const doc = await loadCorrespondenceForActor(actor, _id);
 
   assertCanEditCorrespondence(actor.activeRole, actor.user, doc);
@@ -816,7 +923,12 @@ export const updateCorrespondenceRelations = async (
   const objectId = toObjectId(_id);
   if (!objectId) throwError(FORBIDDEN);
 
-  const { correspondence } = await loadModels();
+  const organizationId = normalizeId(
+    (doc.organization as { _id?: unknown } | null)?._id,
+  );
+
+  const models = await loadModels();
+  const { correspondence } = models;
 
   if (attachmentIds !== undefined) {
     await correspondence.addRelation({
@@ -852,12 +964,14 @@ export const updateCorrespondenceRelations = async (
     string | null | undefined,
     string,
     string,
+    "category" | "template" | "replyTo",
   ][] = [
-    [categoryId, "category", "correspondences"],
-    [templateId, "template", "correspondences"],
+    [categoryId, "category", "correspondences", "category"],
+    [templateId, "template", "correspondences", "template"],
+    [replyToId, "replyTo", "replies", "replyTo"],
   ];
 
-  for (const [id, relation, reverse] of singleRelations) {
+  for (const [id, relation, reverse, kind] of singleRelations) {
     if (id === undefined) continue;
 
     if (id === null || id === "") {
@@ -869,7 +983,21 @@ export const updateCorrespondenceRelations = async (
     }
 
     const relationObjectId = toObjectId(id);
-    if (!relationObjectId) continue;
+    if (!relationObjectId) throwError(FORBIDDEN);
+
+    if (organizationId === null) return throwError(FORBIDDEN);
+
+    const targetModel = kind === "category"
+      ? models.correspondenceCategory
+      : kind === "template"
+      ? models.correspondenceTemplate
+      : models.correspondence;
+
+    await assertRelationTargetBelongsToOrganization(
+      targetModel,
+      id,
+      organizationId,
+    );
 
     await correspondence.addRelation({
       filters: { _id: objectId },

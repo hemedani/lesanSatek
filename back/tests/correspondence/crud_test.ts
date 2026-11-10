@@ -8,7 +8,7 @@
  * Run with: deno task test
  */
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { MongoClient, ObjectId } from "lesan";
+import { create, MongoClient, ObjectId } from "lesan";
 import type { ActiveRole } from "../../utils/authzPolicy.ts";
 import type { CorrespondenceUser } from "../../src/correspondence/service.ts";
 
@@ -35,20 +35,34 @@ const mod = await import("../../mod.ts") as unknown as {
   organization: Model;
   unit: Model;
   correspondence: Model;
+  correspondenceCategory: Model;
+  correspondenceTemplate: Model;
 };
 
-const { user, organization, unit, correspondence } = mod;
+const {
+  user,
+  organization,
+  unit,
+  correspondence,
+  correspondenceCategory,
+  correspondenceTemplate,
+} = mod;
 
 const {
   createCorrespondence,
   listCorrespondences,
   countCorrespondences,
   updateCorrespondence,
+  updateCorrespondenceRelations,
   getCorrespondenceById,
   removeCorrespondence,
 } = await import("../../src/correspondence/service.ts");
 
 const { createCorrespondenceIndexes } = await import("../../models/mod.ts");
+
+const { updateRelationsValidator } = await import(
+  "../../src/correspondence/updateRelations/updateRelations.val.ts"
+);
 
 const idOf = (doc: Doc | null | undefined): string => String(doc?._id);
 
@@ -132,6 +146,60 @@ const createUnit = async (
       organization: {
         _ids: new ObjectId(organizationId),
         relatedRelations: { units: true },
+      },
+    },
+    projection: { _id: 1 },
+  });
+
+  return idOf(created);
+};
+
+const createCategory = async (
+  organizationId: string,
+  creatorId: string,
+  label: string,
+): Promise<string> => {
+  const created = await correspondenceCategory.insertOne({
+    doc: {
+      name: `Correspondence Category ${label}`,
+      enName: `Correspondence Category ${label}`,
+    },
+    relations: {
+      organization: {
+        _ids: new ObjectId(organizationId),
+        relatedRelations: { correspondenceCategories: true },
+      },
+      createdBy: {
+        _ids: new ObjectId(creatorId),
+        relatedRelations: { createdCorrespondenceCategories: true },
+      },
+    },
+    projection: { _id: 1 },
+  });
+
+  return idOf(created);
+};
+
+const createTemplate = async (
+  organizationId: string,
+  creatorId: string,
+  label: string,
+): Promise<string> => {
+  const created = await correspondenceTemplate.insertOne({
+    doc: {
+      name: `Correspondence Template ${label}`,
+      subjectTemplate: `Subject ${label}`,
+      bodyTemplate: `Body ${label}`,
+      direction: "incoming",
+    },
+    relations: {
+      organization: {
+        _ids: new ObjectId(organizationId),
+        relatedRelations: { correspondenceTemplates: true },
+      },
+      createdBy: {
+        _ids: new ObjectId(creatorId),
+        relatedRelations: { createdCorrespondenceTemplates: true },
       },
     },
     projection: { _id: 1 },
@@ -451,6 +519,230 @@ Deno.test("correspondence CRUD services (integration)", async (t) => {
       assertEquals(list.length, 2);
       assertEquals(total, list.length);
     });
+
+    await t.step(
+      "rejects relation targets from another organization on create",
+      async () => {
+        const foreignDoc = await createUser({
+          label: "foreign-assignee",
+          role: employeeRole,
+          unitIds: [unitB],
+          organizationIds: [organizationB],
+        });
+        const foreignCategory = await createCategory(
+          organizationB,
+          idOf(managerDoc),
+          "B",
+        );
+        const foreignTemplate = await createTemplate(
+          organizationB,
+          idOf(managerDoc),
+          "B",
+        );
+        const foreignReply = await createCorrespondence(managerActor, {
+          organizationId: organizationB,
+          direction: "outgoing",
+          subject: "Foreign reply target",
+          senderUnitId: unitB,
+          ownerUnitId: unitB,
+        });
+
+        await assertRejects(
+          async () =>
+            await createCorrespondence(authorActor, {
+              organizationId: organizationA,
+              direction: "incoming",
+              subject: "Foreign assignee",
+              senderUnitId: unitA,
+              ownerUnitId: unitA,
+              assignedToId: idOf(foreignDoc),
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await createCorrespondence(authorActor, {
+              organizationId: organizationA,
+              direction: "incoming",
+              subject: "Foreign category",
+              senderUnitId: unitA,
+              ownerUnitId: unitA,
+              categoryId: foreignCategory,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await createCorrespondence(authorActor, {
+              organizationId: organizationA,
+              direction: "incoming",
+              subject: "Foreign template",
+              senderUnitId: unitA,
+              ownerUnitId: unitA,
+              templateId: foreignTemplate,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await createCorrespondence(authorActor, {
+              organizationId: organizationA,
+              direction: "incoming",
+              subject: "Foreign reply",
+              senderUnitId: unitA,
+              ownerUnitId: unitA,
+              replyToId: idOf(foreignReply),
+            }),
+          Error,
+          "You cant do this",
+        );
+      },
+    );
+
+    let relationDraftId = "";
+
+    await t.step(
+      "accepts same-organization relation targets on create",
+      async () => {
+        const category = await createCategory(
+          organizationA,
+          idOf(managerDoc),
+          "A",
+        );
+        const template = await createTemplate(
+          organizationA,
+          idOf(managerDoc),
+          "A",
+        );
+        const replyTarget = await createCorrespondence(authorActor, {
+          organizationId: organizationA,
+          direction: "outgoing",
+          subject: "Reply target within org",
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+        });
+
+        const created = await createCorrespondence(authorActor, {
+          organizationId: organizationA,
+          direction: "incoming",
+          subject: "Same-org relations",
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+          assignedToId: idOf(otherDoc),
+          categoryId: category,
+          templateId: template,
+          replyToId: idOf(replyTarget),
+        });
+
+        assert(created);
+        assertEquals(idOf(created.assignedTo as Doc), idOf(otherDoc));
+        assertEquals(idOf(created.category as Doc), category);
+        assertEquals(idOf(created.template as Doc), template);
+        assertEquals(idOf(created.replyTo as Doc), idOf(replyTarget));
+        relationDraftId = idOf(created);
+      },
+    );
+
+    await t.step(
+      "rejects foreign relation targets on updateRelations",
+      async () => {
+        const foreignCategory = await createCategory(
+          organizationB,
+          idOf(managerDoc),
+          "B-update",
+        );
+        const foreignTemplate = await createTemplate(
+          organizationB,
+          idOf(managerDoc),
+          "B-update",
+        );
+        const foreignReply = await createCorrespondence(managerActor, {
+          organizationId: organizationB,
+          direction: "outgoing",
+          subject: "Foreign reply target update",
+          senderUnitId: unitB,
+          ownerUnitId: unitB,
+        });
+
+        await assertRejects(
+          async () =>
+            await updateCorrespondenceRelations(authorActor, {
+              _id: relationDraftId,
+              categoryId: foreignCategory,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await updateCorrespondenceRelations(authorActor, {
+              _id: relationDraftId,
+              templateId: foreignTemplate,
+            }),
+          Error,
+          "You cant do this",
+        );
+
+        await assertRejects(
+          async () =>
+            await updateCorrespondenceRelations(authorActor, {
+              _id: relationDraftId,
+              replyToId: idOf(foreignReply),
+            }),
+          Error,
+          "You cant do this",
+        );
+      },
+    );
+
+    await t.step(
+      "updateRelations validator accepts null category and template",
+      () => {
+        const parsed = create({
+          set: {
+            activeRoleId: crypto.randomUUID(),
+            _id: String(new ObjectId()),
+            categoryId: null,
+            templateId: null,
+            replyToId: null,
+          },
+          get: {},
+        }, updateRelationsValidator());
+
+        assertEquals(parsed.set.categoryId, null);
+        assertEquals(parsed.set.templateId, null);
+        assertEquals(parsed.set.replyToId, null);
+      },
+    );
+
+    await t.step(
+      "clearing category and template via updateRelations works",
+      async () => {
+        const cleared = await updateCorrespondenceRelations(authorActor, {
+          _id: relationDraftId,
+          categoryId: null,
+          templateId: null,
+        });
+
+        assert(cleared);
+        assertEquals(cleared.category, undefined);
+        assertEquals(cleared.template, undefined);
+
+        const reloaded = await getCorrespondenceById(
+          authorActor,
+          relationDraftId,
+        );
+        assertEquals(reloaded.category, undefined);
+        assertEquals(reloaded.template, undefined);
+      },
+    );
 
     await t.step(
       "manual numbers are unique per organization and never crash",
