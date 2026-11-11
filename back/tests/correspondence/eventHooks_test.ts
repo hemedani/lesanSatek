@@ -540,6 +540,44 @@ Deno.test("correspondence event hooks only run for matching on_event rules", asy
     );
 
     await t.step(
+      "rules do not fire across organizations",
+      async () => {
+        const beforeCorrespondence = await correspondenceCount();
+
+        await emitCorrespondenceEvent({
+          event: "purchasingRequest.submitted",
+          organizationId: organizationB,
+          actorUserId: idOf(managerDoc),
+          subject: "PR: Cross-org memo",
+          actor: actorFor(managerDoc, managerRole),
+        });
+
+        assertEquals(await correspondenceCount(), beforeCorrespondence);
+      },
+    );
+
+    await t.step(
+      "system actor fallback creates the memo without a caller actor",
+      async () => {
+        const beforeCorrespondence = await correspondenceCount();
+
+        await emitCorrespondenceEvent({
+          event: "purchasingRequest.submitted",
+          organizationId: organizationA,
+          actorUserId: idOf(managerDoc),
+          actorUnitId: unitA,
+          subject: "PR: System fallback memo",
+        });
+
+        assertEquals(await correspondenceCount(), beforeCorrespondence + 1);
+        const memo = await correspondence.findOne({
+          filters: { subject: "PR: System fallback memo" },
+        });
+        assert(memo, "fallback memo must exist");
+      },
+    );
+
+    await t.step(
       "a failing rule action never throws and still creates the memo",
       async () => {
         await addEventRule(managerActor, {

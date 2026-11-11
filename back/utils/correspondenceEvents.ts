@@ -103,6 +103,7 @@ const preferredActor = (
 const buildContext = (input: CorrespondenceEventInput): RuleContext => {
   const organizationId = normalizeId(input.organizationId) as string;
   const context: RuleContext = {
+    ...(input.extra ?? {}),
     event: input.event,
     organizationId,
     actorUserId: normalizeId(input.actorUserId) ?? undefined,
@@ -111,7 +112,6 @@ const buildContext = (input: CorrespondenceEventInput): RuleContext => {
     links: input.entityType && input.entityId
       ? [{ entityType: input.entityType, entityId: input.entityId }]
       : [],
-    ...(input.extra ?? {}),
   };
 
   return context;
@@ -165,14 +165,14 @@ const createMemo = async (
 export const emitCorrespondenceEvent = async (
   input: CorrespondenceEventInput,
 ): Promise<void> => {
-  if (Deno.env.get("CORRESPONDENCE_EVENTS_ENABLED") === "false") return;
-
   const organizationId = normalizeId(input.organizationId);
   const actorUserId = normalizeId(input.actorUserId ?? input.actor?.user?._id);
 
   if (!organizationId || !actorUserId) return;
 
   try {
+    if (Deno.env.get("CORRESPONDENCE_EVENTS_ENABLED") === "false") return;
+
     const context = buildContext(input);
     const rules = await loadActiveRules(organizationId, "on_event");
 

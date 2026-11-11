@@ -61,7 +61,6 @@ export const submitDecisionFn: ActFn = async (body) => {
       quantity: 1,
       title: 1,
       organization: { _id: 1 },
-      requestingUnit: { _id: 1 },
       wareModel: { _id: 1, name: 1, enName: 1 },
       stuff: { _id: 1 },
       process: { _id: 1 },
