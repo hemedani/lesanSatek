@@ -1,6 +1,5 @@
-import { object, objectIdValidation, optional } from "lesan";
+import { boolean, object, objectIdValidation, optional, string } from "lesan";
 import { activeRoleMixin } from "@lib";
-import { selectStruct } from "../../../mod.ts";
 
 export const testValidator = () =>
   object({
@@ -9,5 +8,8 @@ export const testValidator = () =>
       _id: objectIdValidation,
       context: optional(object({})),
     }),
-    get: selectStruct("correspondenceRule", 2),
+    get: object({
+      matched: optional(boolean()),
+      ruleId: optional(string()),
+    }),
   });

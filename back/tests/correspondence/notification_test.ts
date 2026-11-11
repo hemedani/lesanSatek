@@ -895,7 +895,7 @@ Deno.test("correspondence notifications, scheduler, and views (integration)", as
       assertEquals(after.length, before.length);
 
       const overdueCount = await notifyOverdue(idOf(dueSoonRouting), now);
-      assert(overdueCount >= 0);
+      assertEquals(overdueCount, 2);
 
       const stats = await getCorrespondenceStats(managerActor, {
         organizationId: organizationA,
