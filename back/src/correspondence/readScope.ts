@@ -33,6 +33,7 @@ export type CorrespondenceScopeDoc = {
 
 export type CorrespondenceConfidentialityOptions = ScopeLoaderOptions & {
   loadUnitHead?: (unitId: string) => Promise<string | null>;
+  loadHeadedUnitIds?: (userId: string) => Promise<string[]>;
 };
 
 const normalizeId = (value: unknown): string | null => {
@@ -265,7 +266,7 @@ export const correspondenceConfidentialityFilterApplicable = (
 export const correspondenceConfidentialityFilter = async (
   activeRole: ActiveRole,
   user: ScopeUser | undefined,
-  options: ScopeLoaderOptions = {},
+  options: CorrespondenceConfidentialityOptions = {},
 ): Promise<Record<string, unknown> | null> => {
   if (isScopeBypass(activeRole, user)) return null;
 
@@ -294,6 +295,25 @@ export const correspondenceConfidentialityFilter = async (
   if (userId !== null) {
     confidentialClauses.push({ "sender.userId": userId });
     confidentialClauses.push({ "recipients.userId": userId });
+
+    // `ownerUnit.head` is not embedded in stored rows, so resolve units the
+    // actor heads through the loader when one is supplied.
+    if (options.loadHeadedUnitIds) {
+      try {
+        const headedUnitIds = validObjectIds(
+          dedupe(
+            (await options.loadHeadedUnitIds(userId))
+              .map((unitId) => normalizeId(unitId))
+              .filter((id): id is string => id !== null),
+          ),
+        );
+        if (headedUnitIds.length > 0) {
+          confidentialClauses.push({ "ownerUnit._id": { $in: headedUnitIds } });
+        }
+      } catch {
+        // A loader failure must not widen access.
+      }
+    }
   }
 
   const unitIds = await confidentialityParticipantUnitIds(
@@ -311,8 +331,10 @@ export const correspondenceConfidentialityFilter = async (
     confidentialClauses.push({ "recipients.unitId": { $in: unitIds } });
   }
 
+  // Explicit null is treated as Internal (same as the in-memory matcher,
+  // which uses `doc.confidentiality ?? "Internal"`).
   const clauses: Record<string, unknown>[] = [
-    { confidentiality: { $in: ["Public", "Internal"] } },
+    { confidentiality: { $in: ["Public", "Internal", null] } },
     { confidentiality: { $exists: false } },
   ];
 

@@ -111,6 +111,7 @@ const createUnit = async (
   organizationId: string,
   label: string,
   parentUnitId?: string,
+  headId?: string,
 ): Promise<string> => {
   const relations: Record<string, unknown> = {
     organization: {
@@ -123,6 +124,13 @@ const createUnit = async (
     relations.parentUnit = {
       _ids: new ObjectId(parentUnitId),
       relatedRelations: { subUnits: true },
+    };
+  }
+
+  if (headId) {
+    relations.head = {
+      _ids: new ObjectId(headId),
+      relatedRelations: { headedUnits: true },
     };
   }
 
@@ -167,7 +175,7 @@ type InsertInput = {
   status?: string;
   type?: string;
   priority?: string;
-  confidentiality?: string;
+  confidentiality?: string | null;
   direction?: string;
   keywords?: string[];
   referenceNumber?: string;
@@ -237,7 +245,9 @@ const insertCorrespondence = async (
       type: input.type ?? "letter",
       status: input.status ?? "Draft",
       priority: input.priority ?? "Normal",
-      confidentiality: input.confidentiality ?? "Internal",
+      confidentiality: input.confidentiality === undefined
+        ? "Internal"
+        : input.confidentiality,
       subject: input.subject,
       summary: input.summary,
       content: input.content,
@@ -263,6 +273,22 @@ const insertCorrespondence = async (
   });
 
   return created as Doc;
+};
+
+const patchCorrespondenceRaw = async (
+  id: string,
+  set: Record<string, unknown>,
+): Promise<void> => {
+  const client = new MongoClient(MONGO_URI);
+  await client.connect();
+  try {
+    await client.db(DB_NAME).collection("correspondence").updateOne(
+      { _id: new ObjectId(id) },
+      { $set: set },
+    );
+  } finally {
+    await client.close();
+  }
 };
 
 const dropTestDatabase = async (): Promise<void> => {
@@ -293,12 +319,28 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
     scopeType: "unit",
     scopeId: unitId,
   });
+  const ordinaryRole: ActiveRole = {
+    roleId: crypto.randomUUID(),
+    name: "Ordinary",
+  };
+  const unitScopedEmployeeRole = (unitId: string): ActiveRole => ({
+    roleId: crypto.randomUUID(),
+    name: "Employee",
+    scopeType: "unit",
+    scopeId: unitId,
+  });
+  const unitScopedOrdinaryRole = (unitId: string): ActiveRole => ({
+    roleId: crypto.randomUUID(),
+    name: "Ordinary",
+    scopeType: "unit",
+    scopeId: unitId,
+  });
 
   const managerDoc = await createUser({ label: "manager", role: managerRole });
   const organizationA = await createOrganization(idOf(managerDoc), "A");
   const organizationB = await createOrganization(idOf(managerDoc), "B");
   const unitA = await createUnit(organizationA, "A");
-  await createUnit(organizationA, "Child", unitA);
+  const unitChild = await createUnit(organizationA, "Child", unitA);
   const unitB = await createUnit(organizationB, "B");
   const unitInbox = await createUnit(organizationA, "Inbox");
   const unitOutbox = await createUnit(organizationA, "Outbox");
@@ -351,6 +393,36 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
     unitIds: [unitA],
     organizationIds: [organizationA],
   });
+  const ordinaryDoc = await createUser({
+    label: "ordinary",
+    role: ordinaryRole,
+    unitIds: [unitA],
+    organizationIds: [organizationA],
+  });
+  const scopedEmployeeDoc = await createUser({
+    label: "scoped-employee",
+    role: unitScopedEmployeeRole(unitA),
+    unitIds: [unitA],
+    organizationIds: [organizationA],
+  });
+  const scopedOrdinaryDoc = await createUser({
+    label: "scoped-ordinary",
+    role: unitScopedOrdinaryRole(unitA),
+    unitIds: [unitA],
+    organizationIds: [organizationA],
+  });
+  const ownerHeadDoc = await createUser({
+    label: "owner-head",
+    role: employeeRole,
+    unitIds: [unitA],
+    organizationIds: [organizationA],
+  });
+  const unitHeaded = await createUnit(
+    organizationA,
+    "Headed",
+    undefined,
+    idOf(ownerHeadDoc),
+  );
 
   const managerActor = actor(managerDoc, managerRole);
   const namedActor = actor(namedDoc, employeeRole, [unitA], [organizationA]);
@@ -387,6 +459,30 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
   const orgHeadActor = actor(
     orgHeadDoc,
     orgHeadRole(organizationA),
+    [unitA],
+    [organizationA],
+  );
+  const ordinaryActor = actor(
+    ordinaryDoc,
+    ordinaryRole,
+    [unitA],
+    [organizationA],
+  );
+  const scopedEmployeeActor = actor(
+    scopedEmployeeDoc,
+    unitScopedEmployeeRole(unitA),
+    [unitA],
+    [organizationA],
+  );
+  const scopedOrdinaryActor = actor(
+    scopedOrdinaryDoc,
+    unitScopedOrdinaryRole(unitA),
+    [unitA],
+    [organizationA],
+  );
+  const ownerHeadActor = actor(
+    ownerHeadDoc,
+    employeeRole,
     [unitA],
     [organizationA],
   );
@@ -477,6 +573,34 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
         limit: 100,
       });
       assertEquals(Array.isArray(paren), true);
+
+      await insertCorrespondence({
+        ...base,
+        subject: "Literal [ bracket",
+      });
+      const bracket = await listCorrespondences(managerActor, {
+        search: "[",
+        limit: 100,
+      });
+      assertEquals(bracket.length, 1);
+      assertEquals(bracket[0].subject, "Literal [ bracket");
+    });
+
+    await t.step("caps search terms at 200 characters", async () => {
+      await insertCorrespondence({
+        ...base,
+        subject: "Q".repeat(200),
+      });
+      await insertCorrespondence({
+        ...base,
+        subject: "Q".repeat(201),
+      });
+
+      const capped = await listCorrespondences(managerActor, {
+        search: "Q".repeat(250),
+        limit: 100,
+      });
+      assertEquals(capped.length, 2);
     });
 
     await t.step("ANDs search with filters and date range", async () => {
@@ -566,6 +690,28 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
         [...pageDocs].reverse(),
       );
 
+      const bySubject = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "subject",
+        sortOrder: "asc",
+        limit: 100,
+      });
+      assertEquals(
+        bySubject.map((row) => row.subject),
+        pageDocs.map((_, index) => `PageTok ${index + 1}`),
+      );
+
+      const byId = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "_id",
+        sortOrder: "asc",
+        limit: 100,
+      });
+      assertEquals(
+        byId.map((row) => idOf(row)),
+        [...pageDocs].sort(),
+      );
+
       const invalid = await listCorrespondences(managerActor, {
         search: "PageTok",
         sortBy: "$where",
@@ -579,6 +725,92 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
         invalid.map((row) => idOf(row)),
         fallback.map((row) => idOf(row)),
       );
+    });
+
+    await t.step("clamps pagination inputs before skip and limit", async () => {
+      const all = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "createdAt",
+        sortOrder: "asc",
+        limit: 100,
+      });
+      const allIds = all.map((row) => idOf(row));
+      assertEquals(allIds.length, 5);
+
+      for (const page of [0, -3, 1.9]) {
+        const rows = await listCorrespondences(managerActor, {
+          search: "PageTok",
+          sortBy: "createdAt",
+          sortOrder: "asc",
+          limit: 2,
+          page,
+        });
+        assertEquals(rows.map((row) => idOf(row)), allIds.slice(0, 2));
+      }
+
+      const zeroLimit = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "createdAt",
+        sortOrder: "asc",
+        limit: 0,
+        page: 1,
+      });
+      assertEquals(zeroLimit.map((row) => idOf(row)), allIds.slice(0, 1));
+
+      const fractionalLimit = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "createdAt",
+        sortOrder: "asc",
+        limit: 2.9,
+        page: 1,
+      });
+      assertEquals(
+        fractionalLimit.map((row) => idOf(row)),
+        allIds.slice(0, 2),
+      );
+
+      const fractionalPage = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "createdAt",
+        sortOrder: "asc",
+        limit: 2,
+        page: 2.9,
+      });
+      assertEquals(
+        fractionalPage.map((row) => idOf(row)),
+        allIds.slice(2, 4),
+      );
+
+      const negativeSkip = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "createdAt",
+        sortOrder: "asc",
+        limit: 2,
+        skip: -5,
+      });
+      assertEquals(
+        negativeSkip.map((row) => idOf(row)),
+        allIds.slice(0, 2),
+      );
+
+      const fractionalSkip = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        sortBy: "createdAt",
+        sortOrder: "asc",
+        limit: 2,
+        skip: 1.7,
+      });
+      assertEquals(
+        fractionalSkip.map((row) => idOf(row)),
+        allIds.slice(1, 3),
+      );
+
+      const hugeLimit = await listCorrespondences(managerActor, {
+        search: "PageTok",
+        limit: 1000,
+        page: 1,
+      });
+      assertEquals(hugeLimit.length, 5);
     });
 
     await t.step("count matches list for the same filters", async () => {
@@ -662,6 +894,147 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
       },
     );
 
+    await t.step("treats null confidentiality as Internal", async () => {
+      await insertCorrespondence({
+        ...base,
+        subject: "NullConfTok",
+        confidentiality: null,
+        readByUserIds: [idOf(outsiderDoc)],
+        senderUnitId: unitB,
+        ownerUnitId: unitB,
+      });
+
+      const rows = await listCorrespondences(outsiderActor, {
+        search: "NullConfTok",
+        limit: 100,
+      });
+      assertEquals(rows.length, 1);
+    });
+
+    await t.step(
+      "grants owner-unit heads and enforces Ordinary/Secret boundaries",
+      async () => {
+        await insertCorrespondence({
+          ...base,
+          subject: "SecretCreatorTok",
+          confidentiality: "Secret",
+          createdById: idOf(outsiderDoc),
+          assignedToId: idOf(outsiderDoc),
+        });
+        const secretByCreator = await listCorrespondences(outsiderActor, {
+          search: "SecretCreatorTok",
+          limit: 100,
+        });
+        assertEquals(secretByCreator.length, 0);
+
+        await insertCorrespondence({
+          ...base,
+          subject: "OrdinaryTok named",
+          confidentiality: "Secret",
+          recipients: [
+            { kind: "to", userId: idOf(ordinaryDoc), unitId: unitA },
+          ],
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "OrdinaryTok creator",
+          confidentiality: "Secret",
+          createdById: idOf(ordinaryDoc),
+          assignedToId: idOf(ordinaryDoc),
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "OrdinaryConfTok",
+          confidentiality: "Confidential",
+          recipients: [
+            { kind: "to", userId: idOf(ordinaryDoc), unitId: unitA },
+          ],
+        });
+
+        const ordinarySecret = await listCorrespondences(ordinaryActor, {
+          search: "OrdinaryTok",
+          limit: 100,
+        });
+        assertEquals(ordinarySecret.length, 1);
+        assertEquals(ordinarySecret[0].subject, "OrdinaryTok named");
+
+        const ordinaryConfidential = await listCorrespondences(
+          ordinaryActor,
+          { search: "OrdinaryConfTok", limit: 100 },
+        );
+        assertEquals(ordinaryConfidential.length, 1);
+
+        await insertCorrespondence({
+          ...base,
+          subject: "OwnerHeadTok granted",
+          confidentiality: "Confidential",
+          ownerUnitId: unitHeaded,
+          senderUnitId: unitHeaded,
+          recipients: [{ kind: "to", unitId: unitB }],
+          readByUserIds: [idOf(ownerHeadDoc)],
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "OwnerHeadTok denied",
+          confidentiality: "Confidential",
+          ownerUnitId: unitHeaded,
+          senderUnitId: unitHeaded,
+          recipients: [{ kind: "to", unitId: unitB }],
+          readByUserIds: [idOf(outsiderDoc)],
+        });
+
+        const ownerHeadRows = await listCorrespondences(ownerHeadActor, {
+          search: "OwnerHeadTok",
+          limit: 100,
+        });
+        assertEquals(ownerHeadRows.length, 1);
+        assertEquals(ownerHeadRows[0].subject, "OwnerHeadTok granted");
+
+        const ownerHeadOther = await listCorrespondences(outsiderActor, {
+          search: "OwnerHeadTok",
+          limit: 100,
+        });
+        assertEquals(ownerHeadOther.length, 0);
+      },
+    );
+
+    await t.step(
+      "keeps in-memory confidentiality for unit-scoped non-head roles",
+      async () => {
+        const fallbackChild = await insertCorrespondence({
+          ...base,
+          subject: "FallbackTok child",
+          confidentiality: "Confidential",
+          ownerUnitId: unitChild,
+          senderUnitId: unitChild,
+          recipients: [{ kind: "to", unitId: unitChild }],
+          readByUserIds: [idOf(scopedEmployeeDoc), idOf(scopedOrdinaryDoc)],
+        });
+        await patchCorrespondenceRaw(idOf(fallbackChild), {
+          "ownerUnit.parentUnit": { _id: new ObjectId(unitA) },
+          "senderUnit.parentUnit": { _id: new ObjectId(unitA) },
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "FallbackTok foreign",
+          confidentiality: "Confidential",
+          ownerUnitId: unitB,
+          senderUnitId: unitB,
+          recipients: [{ kind: "to", unitId: unitB }],
+          readByUserIds: [idOf(scopedEmployeeDoc), idOf(scopedOrdinaryDoc)],
+        });
+
+        for (const scopedActor of [scopedEmployeeActor, scopedOrdinaryActor]) {
+          const rows = await listCorrespondences(scopedActor, {
+            search: "FallbackTok",
+            limit: 100,
+          });
+          assertEquals(rows.length, 1);
+          assertEquals(rows[0].subject, "FallbackTok child");
+        }
+      },
+    );
+
     await t.step(
       "inbox and outbox totals count all matches before paging",
       async () => {
@@ -721,6 +1094,113 @@ Deno.test("correspondence search, confidentiality, and paging", async (t) => {
           (row) => idOf(row),
         );
         assertEquals(new Set(outboxIds).size, 3);
+      },
+    );
+
+    await t.step(
+      "confidential inbox and outbox totals equal the filtered count",
+      async () => {
+        await insertCorrespondence({
+          ...base,
+          subject: "InboxConfTok named",
+          confidentiality: "Confidential",
+          assignedToId: idOf(inboxDoc),
+          recipients: [
+            { kind: "to", userId: idOf(inboxDoc), unitId: unitInbox },
+          ],
+          senderUnitId: unitInbox,
+          ownerUnitId: unitInbox,
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "InboxConfTok unit",
+          confidentiality: "Confidential",
+          assignedToId: idOf(inboxDoc),
+          senderUnitId: unitInbox,
+          ownerUnitId: unitInbox,
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "InboxSecretTok named",
+          confidentiality: "Secret",
+          assignedToId: idOf(inboxDoc),
+          recipients: [
+            { kind: "to", userId: idOf(inboxDoc), unitId: unitInbox },
+          ],
+          senderUnitId: unitInbox,
+          ownerUnitId: unitInbox,
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "InboxSecretTok hidden",
+          confidentiality: "Secret",
+          assignedToId: idOf(inboxDoc),
+          senderUnitId: unitInbox,
+          ownerUnitId: unitInbox,
+        });
+
+        const inboxItems: Doc[] = [];
+        let inboxPage = 1;
+        let inboxTotal = 0;
+        do {
+          const result = await getCorrespondenceInbox(inboxActor, {
+            filter: "all",
+            limit: 2,
+            page: inboxPage,
+          });
+          inboxTotal = result.total;
+          inboxItems.push(...result.items);
+          inboxPage += 1;
+        } while (inboxItems.length < inboxTotal && inboxPage < 20);
+
+        assertEquals(inboxTotal, 6);
+        assertEquals(inboxItems.length, inboxTotal);
+        assertEquals(new Set(inboxItems.map((row) => idOf(row))).size, 6);
+
+        await insertCorrespondence({
+          ...base,
+          subject: "OutboxConfTok",
+          confidentiality: "Confidential",
+          createdById: idOf(outboxDoc),
+          senderUnitId: unitOutbox,
+          ownerUnitId: unitOutbox,
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "OutboxSecretTok named",
+          confidentiality: "Secret",
+          createdById: idOf(outboxDoc),
+          recipients: [
+            { kind: "to", userId: idOf(outboxDoc), unitId: unitOutbox },
+          ],
+          senderUnitId: unitOutbox,
+          ownerUnitId: unitOutbox,
+        });
+        await insertCorrespondence({
+          ...base,
+          subject: "OutboxSecretTok hidden",
+          confidentiality: "Secret",
+          createdById: idOf(outboxDoc),
+          senderUnitId: unitOutbox,
+          ownerUnitId: unitOutbox,
+        });
+
+        const outboxItems: Doc[] = [];
+        let outboxPage = 1;
+        let outboxTotal = 0;
+        do {
+          const result = await getCorrespondenceOutbox(outboxActor, {
+            limit: 2,
+            page: outboxPage,
+          });
+          outboxTotal = result.total;
+          outboxItems.push(...result.items);
+          outboxPage += 1;
+        } while (outboxItems.length < outboxTotal && outboxPage < 20);
+
+        assertEquals(outboxTotal, 5);
+        assertEquals(outboxItems.length, outboxTotal);
+        assertEquals(new Set(outboxItems.map((row) => idOf(row))).size, 5);
       },
     );
 

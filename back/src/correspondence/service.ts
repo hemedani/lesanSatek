@@ -911,6 +911,40 @@ export const getCorrespondenceById = async (
 ): Promise<Record<string, unknown>> =>
   await loadCorrespondenceForActor(actor, id, projection);
 
+const CORRESPONDENCE_CONFIDENTIALITY_LOADERS:
+  CorrespondenceConfidentialityOptions = {
+    loadUnitHead: async (unitId: string): Promise<string | null> => {
+      const objectId = toObjectId(unitId);
+      if (!objectId) return null;
+
+      const { unit } = await loadModels();
+      const row = await unit.findOne({
+        filters: { _id: objectId },
+        projection: { _id: 1, head: 1 },
+      });
+
+      return normalizeId(
+        (row?.head as { _id?: unknown } | undefined)?._id,
+      );
+    },
+    loadHeadedUnitIds: async (userId: string): Promise<string[]> => {
+      const objectId = toObjectId(userId);
+      if (!objectId) return [];
+
+      const { unit } = await loadModels();
+      const rows = await unit.find({
+        filters: { "head._id": objectId },
+        projection: { _id: 1 },
+      }).toArray();
+
+      return dedupe(
+        rows
+          .map((row) => normalizeId(row._id))
+          .filter((id): id is string => id !== null),
+      );
+    },
+  };
+
 const MAX_SEARCH_LENGTH = 200;
 
 const CORRESPONDENCE_SORT_FIELDS = new Set([
@@ -920,7 +954,9 @@ const CORRESPONDENCE_SORT_FIELDS = new Set([
   "dueDate",
   "priority",
   "status",
+  "subject",
   "number",
+  "_id",
 ]);
 
 export const escapeRegex = (value: string): string =>
@@ -937,6 +973,11 @@ const buildSearchCondition = (
   const pattern = escapeRegex(term);
   const anchoredPattern = `^${pattern}`;
 
+  // NOTE: case-insensitive regexes (including the anchored `number` /
+  // `referenceNumber` clauses) generally cannot use a standard B-tree index
+  // because of the "i" option, so these clauses still perform collection
+  // scans. A case-insensitive index or normalized lowercase field would be
+  // required to make them index-backed.
   return {
     $or: [
       { subject: { $regex: pattern, $options: "i" } },
@@ -947,6 +988,24 @@ const buildSearchCondition = (
       { number: { $regex: anchoredPattern, $options: "i" } },
     ],
   };
+};
+
+const clampListPagination = (
+  filter: CorrespondenceFilter,
+): { limit: number; skip: number } => {
+  const rawLimit = filter.limit ?? 50;
+  const rawPage = filter.page ?? 1;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(1, Math.floor(rawLimit)), 100)
+    : 50;
+  const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+  const skip = filter.skip === undefined
+    ? limit * (page - 1)
+    : Number.isFinite(filter.skip)
+    ? Math.max(0, Math.floor(filter.skip))
+    : 0;
+
+  return { limit, skip };
 };
 
 const resolveCorrespondenceSort = (
@@ -1033,6 +1092,7 @@ const buildVisibleCorrespondenceMatch = async (
     const confidentialityMatch = await correspondenceConfidentialityFilter(
       activeRole,
       user,
+      CORRESPONDENCE_CONFIDENTIALITY_LOADERS,
     );
     if (confidentialityMatch !== null) conditions.push(confidentialityMatch);
   }
@@ -1052,6 +1112,7 @@ const applyInMemoryConfidentiality = async (
         actor.activeRole,
         actor.user,
         row as CorrespondenceScopeDoc,
+        CORRESPONDENCE_CONFIDENTIALITY_LOADERS,
       )
     ) {
       visible.push(row);
@@ -1096,8 +1157,7 @@ export const listCorrespondences = async (
   actor: CorrespondenceActor,
   filter: CorrespondenceFilter = {},
 ): Promise<Record<string, unknown>[]> => {
-  const limit = filter.limit ?? 50;
-  const skip = filter.skip ?? limit * ((filter.page ?? 1) - 1);
+  const { limit, skip } = clampListPagination(filter);
   const page = await visibleCorrespondenceRows(actor, filter, { skip, limit });
 
   if (!filter.get || page.length === 0) return page;
@@ -6785,6 +6845,7 @@ const pagedCorrespondenceResult = async (
     const confidentialityMatch = await correspondenceConfidentialityFilter(
       activeRole,
       user,
+      CORRESPONDENCE_CONFIDENTIALITY_LOADERS,
     );
     if (confidentialityMatch !== null) conditions.push(confidentialityMatch);
   }
@@ -7048,6 +7109,7 @@ export const getCorrespondenceThread = async (
         actor.activeRole,
         actor.user,
         row as Parameters<typeof correspondenceConfidentialityMatch>[2],
+        CORRESPONDENCE_CONFIDENTIALITY_LOADERS,
       )
     ) {
       visible.push(row);
@@ -7208,6 +7270,7 @@ export const getCorrespondenceStats = async (
     const confidentialityMatch = await correspondenceConfidentialityFilter(
       activeRole,
       user,
+      CORRESPONDENCE_CONFIDENTIALITY_LOADERS,
     );
     if (confidentialityMatch !== null) conditions.push(confidentialityMatch);
   }
