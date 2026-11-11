@@ -36,9 +36,19 @@ const mod = await import("../../mod.ts") as unknown as {
   unit: Model;
   correspondence: Model;
   correspondenceRouting: Model;
+  correspondenceCategory: Model;
+  correspondenceTemplate: Model;
 };
 
-const { user, organization, unit, correspondence, correspondenceRouting } = mod;
+const {
+  user,
+  organization,
+  unit,
+  correspondence,
+  correspondenceRouting,
+  correspondenceCategory,
+  correspondenceTemplate,
+} = mod;
 
 const {
   createCorrespondence,
@@ -52,6 +62,8 @@ const {
   bulkCorrespondenceAction,
   replyToCorrespondence,
   getCorrespondenceThread,
+  updateCorrespondenceRelations,
+  loadCorrespondenceForActor,
 } = await import("../../src/correspondence/service.ts");
 
 const { createCorrespondenceIndexes } = await import("../../models/mod.ts");
@@ -228,6 +240,13 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
       direction?: "incoming" | "outgoing" | "internal";
       subject?: string;
       recipients?: Record<string, unknown>[];
+      type?: string;
+      priority?: string;
+      confidentiality?: string;
+      assignedToId?: string;
+      categoryId?: string;
+      templateId?: string;
+      threadKey?: string;
     } = {},
   ): Promise<Doc> =>
     await createCorrespondence(authorActor, {
@@ -237,7 +256,63 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
       senderUnitId: unitA,
       ownerUnitId: unitA,
       recipients: input.recipients,
+      type: input.type,
+      priority: input.priority,
+      confidentiality: input.confidentiality,
+      assignedToId: input.assignedToId,
+      categoryId: input.categoryId,
+      templateId: input.templateId,
+      threadKey: input.threadKey,
     }) as Doc;
+
+  const threadCategoryId = idOf(
+    await correspondenceCategory.insertOne({
+      doc: {
+        name: `Lifecycle Category ${RUN_ID}`,
+        enName: `Lifecycle Category ${RUN_ID}`,
+      },
+      relations: {
+        organization: {
+          _ids: new ObjectId(organizationA),
+          relatedRelations: { correspondenceCategories: true },
+        },
+        createdBy: {
+          _ids: new ObjectId(idOf(managerDoc)),
+          relatedRelations: { createdCorrespondenceCategories: true },
+        },
+      },
+      projection: { _id: 1 },
+    }),
+  );
+
+  const threadTemplateId = idOf(
+    await correspondenceTemplate.insertOne({
+      doc: {
+        name: `Lifecycle Template ${RUN_ID}`,
+        subjectTemplate: `Template Subject ${RUN_ID}`,
+        bodyTemplate: "Template Body",
+        direction: "incoming",
+      },
+      relations: {
+        organization: {
+          _ids: new ObjectId(organizationA),
+          relatedRelations: { correspondenceTemplates: true },
+        },
+        createdBy: {
+          _ids: new ObjectId(idOf(managerDoc)),
+          relatedRelations: { createdCorrespondenceTemplates: true },
+        },
+      },
+      projection: { _id: 1 },
+    }),
+  );
+
+  const unitHeadRole: ActiveRole = {
+    roleId: crypto.randomUUID(),
+    name: "UnitHead",
+    scopeType: "unit",
+    scopeId: unitA,
+  };
 
   try {
     await t.step(
@@ -644,6 +719,12 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
         const original = await createDraft({
           direction: "incoming",
           subject: `Thread root ${RUN_ID}`,
+          type: "memorandum",
+          priority: "Urgent",
+          confidentiality: "Confidential",
+          assignedToId: idOf(authorDoc),
+          categoryId: threadCategoryId,
+          templateId: threadTemplateId,
         });
         threadRootId = idOf(original);
 
@@ -655,9 +736,15 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
 
         assertEquals(reply?.status, "Draft");
         assertEquals(reply?.direction, "outgoing");
+        assertEquals(reply?.type, "memorandum");
+        assertEquals(reply?.priority, "Urgent");
+        assertEquals(reply?.confidentiality, "Confidential");
         assertEquals(reply?.type, original.type);
         assertEquals(reply?.priority, original.priority);
         assertEquals(reply?.confidentiality, original.confidentiality);
+        assertEquals(idOf(reply?.assignedTo as Doc), idOf(authorDoc));
+        assertEquals(idOf(reply?.category as Doc), threadCategoryId);
+        assertEquals(idOf(reply?.template as Doc), threadTemplateId);
         assertEquals(idOf(reply?.replyTo as Doc), threadRootId);
         assertEquals(reply?.subject, `Re: ${String(original.subject)}`);
         assertEquals(reply?.threadKey, threadRootId);
@@ -688,6 +775,33 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
     );
 
     await t.step(
+      "reply reuses an existing threadKey and does not double the Re: prefix",
+      async () => {
+        const threadKey = `existing-thread-${RUN_ID}`;
+        const original = await createDraft({
+          direction: "incoming",
+          subject: `Re: Already prefixed ${RUN_ID}`,
+          threadKey,
+        });
+        const reply = await replyToCorrespondence(authorActor, {
+          _id: idOf(original),
+        }) as Doc;
+
+        assertEquals(reply?.threadKey, threadKey);
+        assertEquals(reply?.subject, `Re: Already prefixed ${RUN_ID}`);
+
+        const thread = await getCorrespondenceThread(authorActor, {
+          threadKey,
+          get: { _id: 1 },
+        });
+        assertEquals(
+          thread.map((row) => idOf(row)),
+          [idOf(original), idOf(reply)],
+        );
+      },
+    );
+
+    await t.step(
       "sending a reply marks the original Replied with history",
       async () => {
         await setStatus(threadRootId, "Received");
@@ -706,6 +820,96 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
         assertEquals(history[history.length - 1].action, "replied");
         assert(!original?.completedAt);
         assert(!original?.archivedAt);
+      },
+    );
+
+    await t.step(
+      "sending a reply leaves non-transitionable Registered originals intact",
+      async () => {
+        const original = await createDraft({
+          direction: "incoming",
+          subject: `Registered root ${RUN_ID}`,
+        });
+        await registerCorrespondence(authorActor, { _id: idOf(original) });
+
+        const reply = await replyToCorrespondence(authorActor, {
+          _id: idOf(original),
+        }) as Doc;
+        await setStatus(idOf(reply), "Approved");
+
+        const sent = await sendCorrespondence(authorActor, {
+          _id: idOf(reply),
+        });
+        assertEquals(sent?.status, "Sent");
+
+        const refetched = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(original)) },
+        });
+        assertEquals(refetched?.status, "Registered");
+        const history = refetched?.history as Doc[];
+        assert(!history.some((entry) => entry.action === "replied"));
+      },
+    );
+
+    await t.step(
+      "sending a reply leaves originals archived after the reply archived",
+      async () => {
+        const original = await createDraft({
+          direction: "incoming",
+          subject: `Archived after reply ${RUN_ID}`,
+        });
+        const reply = await replyToCorrespondence(authorActor, {
+          _id: idOf(original),
+        }) as Doc;
+        await setStatus(idOf(original), "Archived");
+        await setStatus(idOf(reply), "Approved");
+
+        await sendCorrespondence(authorActor, { _id: idOf(reply) });
+
+        const refetched = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(original)) },
+        });
+        assertEquals(refetched?.status, "Archived");
+        const history = refetched?.history as Doc[];
+        assert(!history.some((entry) => entry.action === "replied"));
+      },
+    );
+
+    await t.step(
+      "sending a reply preserves completedAt and archivedAt timestamps",
+      async () => {
+        const original = await createDraft({
+          direction: "incoming",
+          subject: `Timestamps root ${RUN_ID}`,
+        });
+        const reply = await replyToCorrespondence(authorActor, {
+          _id: idOf(original),
+        }) as Doc;
+
+        const completedAt = new Date("2020-01-02T03:04:05.000Z");
+        const archivedAt = new Date("2020-02-03T04:05:06.000Z");
+        await correspondence.findOneAndUpdate({
+          filter: { _id: new ObjectId(idOf(original)) },
+          update: {
+            $set: { status: "Received", completedAt, archivedAt },
+          },
+        });
+        await setStatus(idOf(reply), "Approved");
+
+        await sendCorrespondence(authorActor, { _id: idOf(reply) });
+
+        const refetched = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(original)) },
+        });
+        assertEquals(refetched?.status, "Replied");
+        assertEquals(
+          new Date(refetched?.completedAt as Date).getTime(),
+          completedAt.getTime(),
+        );
+        assertEquals(
+          new Date(refetched?.archivedAt as Date).getTime(),
+          archivedAt.getTime(),
+        );
       },
     );
 
@@ -739,7 +943,7 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
     );
 
     await t.step(
-      "reply rejects out-of-scope actors",
+      "reply allows named recipients to read but rejects their create scope",
       async () => {
         const foreignDoc = await createUser({
           label: "foreign-replier",
@@ -755,13 +959,113 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
           [organizationC],
         );
 
+        const foreignReadable = await createDraft({
+          subject: `Foreign recipient ${RUN_ID}`,
+          recipients: [
+            { kind: "to", userId: idOf(foreignDoc), unitId: unitC },
+          ],
+        });
+        const readable = await loadCorrespondenceForActor(
+          foreignActor,
+          idOf(foreignReadable),
+        );
+        assertEquals(idOf(readable), idOf(foreignReadable));
         await assertRejects(
           async () =>
             await replyToCorrespondence(foreignActor, {
-              _id: threadRootId,
+              _id: idOf(foreignReadable),
             }),
           Error,
         );
+
+        const siblingDoc = await createUser({
+          label: "sibling-replier",
+          role: employeeRole,
+          features: ["canManageCorrespondence"],
+          unitIds: [unitA2],
+          organizationIds: [organizationA],
+        });
+        const siblingActor = actor(
+          siblingDoc,
+          employeeRole,
+          [unitA2],
+          [organizationA],
+        );
+
+        const siblingReadable = await createDraft({
+          subject: `Sibling recipient ${RUN_ID}`,
+          recipients: [
+            { kind: "to", userId: idOf(siblingDoc), unitId: unitA2 },
+          ],
+        });
+        const siblingLoaded = await loadCorrespondenceForActor(
+          siblingActor,
+          idOf(siblingReadable),
+        );
+        assertEquals(idOf(siblingLoaded), idOf(siblingReadable));
+        await assertRejects(
+          async () =>
+            await replyToCorrespondence(siblingActor, {
+              _id: idOf(siblingReadable),
+            }),
+          Error,
+        );
+      },
+    );
+
+    await t.step(
+      "send cannot flip an original the actor cannot write via crafted replyTo",
+      async () => {
+        const unitHeadDoc = await createUser({
+          label: "crafted-reply-unit-head",
+          role: unitHeadRole,
+          features: [
+            "canManageCorrespondence",
+            "canDispatchCorrespondence",
+          ],
+          unitIds: [unitA],
+          organizationIds: [organizationA],
+        });
+        const unitHeadActor = actor(
+          unitHeadDoc,
+          unitHeadRole,
+          [unitA],
+          [organizationA],
+        );
+
+        const target = await createCorrespondence(managerActor, {
+          organizationId: organizationA,
+          direction: "incoming",
+          subject: `Crafted target ${RUN_ID}`,
+          senderUnitId: unitA2,
+          ownerUnitId: unitA2,
+        }) as Doc;
+        await setStatus(idOf(target), "Received");
+
+        const reply = await createCorrespondence(unitHeadActor, {
+          organizationId: organizationA,
+          direction: "outgoing",
+          subject: `Crafted reply ${RUN_ID}`,
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+        }) as Doc;
+        await updateCorrespondenceRelations(unitHeadActor, {
+          _id: idOf(reply),
+          replyToId: idOf(target),
+        });
+        await setStatus(idOf(reply), "Approved");
+
+        const sent = await sendCorrespondence(unitHeadActor, {
+          _id: idOf(reply),
+        });
+        assertEquals(sent?.status, "Sent");
+
+        const refetchedTarget = await correspondence.findOne({
+          filters: { _id: new ObjectId(idOf(target)) },
+        });
+        assertEquals(refetchedTarget?.status, "Received");
+        const history = refetchedTarget?.history as Doc[];
+        assert(!history.some((entry) => entry.action === "replied"));
       },
     );
   } finally {

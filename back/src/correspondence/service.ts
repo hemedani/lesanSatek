@@ -854,6 +854,25 @@ export const replyToCorrespondence = async (
   const originalThreadKey = normalizeId(original.threadKey);
   const threadKey = originalThreadKey ?? originalId;
 
+  const { correspondence } = await loadModels();
+
+  if (!originalThreadKey) {
+    const originalObjectId = toObjectId(originalId);
+    if (!originalObjectId) return throwError(FORBIDDEN);
+
+    await correspondence.findOneAndUpdate({
+      filter: {
+        _id: originalObjectId,
+        $or: [
+          { threadKey: { $exists: false } },
+          { threadKey: null },
+          { threadKey: "" },
+        ],
+      },
+      update: { $set: { threadKey: originalId } },
+    });
+  }
+
   const reply = await createCorrespondence(actor, {
     organizationId,
     direction: replyDirectionFor(original.direction),
@@ -878,23 +897,9 @@ export const replyToCorrespondence = async (
 
   const replyId = normalizeId(reply?._id);
   if (!replyId) return reply;
+  if (!toObjectId(replyId)) return throwError(FORBIDDEN);
 
-  const { correspondence } = await loadModels();
-
-  if (!originalThreadKey) {
-    const originalObjectId = toObjectId(originalId);
-    if (originalObjectId) {
-      await correspondence.findOneAndUpdate({
-        filter: { _id: originalObjectId },
-        update: { $set: { threadKey: originalId } },
-      });
-    }
-  }
-
-  return await correspondence.findOne({
-    filters: { _id: toObjectId(replyId) ?? undefined },
-    ...(input.get ? { projection: input.get } : {}),
-  });
+  return await loadCorrespondenceForActor(actor, replyId, input.get);
 };
 
 export const getCorrespondenceById = async (
@@ -1838,7 +1843,7 @@ export const sendCorrespondence = async (
   );
 
   const replyToId = relationIdOf(doc, "replyTo");
-  if (replyToId) {
+  if (updated && replyToId) {
     try {
       const originalObjectId = toObjectId(replyToId);
       if (originalObjectId) {
@@ -1855,6 +1860,11 @@ export const sendCorrespondence = async (
           originalStatus !== "Cancelled"
         ) {
           try {
+            assertCanWriteCorrespondence(
+              actor.activeRole,
+              actor.user,
+              original,
+            );
             assertCorrespondenceTransition(
               originalStatus as CorrespondenceStatus,
               "Replied",
@@ -1862,7 +1872,7 @@ export const sendCorrespondence = async (
             );
             const now = new Date();
             await correspondence.findOneAndUpdate({
-              filter: { _id: originalObjectId },
+              filter: { _id: originalObjectId, status: originalStatus },
               update: {
                 $set: {
                   status: "Replied",

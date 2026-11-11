@@ -13,7 +13,7 @@ export const replySetup = () =>
       setUser,
       grantAccess([
         { roles: ["Manager", "Admin"] },
-        { roles: ["OrgHead", "UnitHead", "Employee", "Ordinary"] },
+        { roles: ["OrgHead", "UnitHead", "Employee"] },
       ]),
     ],
     validator: replyValidator(),
