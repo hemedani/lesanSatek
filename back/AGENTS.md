@@ -74,6 +74,48 @@ The backend defines models across four domains: Organizational, Procurement/Purc
 - **GoodsReceipt** - Incoming goods document (receiptNumber, description, receivedAt, status: pending|completed|partially_rejected, items: embedded array of {purchaseOrderItemId, wareModelId, quantityReceived/Accepted/Rejected, batchNo?, expirationDate?}). Custom action: add triggers inventory, PO status update, auto-payment, budget conversion. Relations: purchasingRequest, receivedBy, receivingUnit.
 - **PaymentOrder** - Payment authorization (title, amount, description, status: draft|sent_to_finance|paid|cancelled, paidAt). Custom action: markPaid converts encumbrances to spent. Relations: purchasingRequest, issuedBy, approvedBy?, payTo (store), financialUnit.
 
+#### Correspondence Domain
+
+Office automation for incoming/outgoing/internal documents: registration and numbering, routing and referral, signatures, templates and categories, rule-driven automation, entity links, notifications, inbox/outbox, threads, timeline, and dashboard statistics. Documents embed a `sender`/`recipients` snapshot, an append-only `history`, and AI enrichment (`ai`) while relations provide scoped navigation.
+
+- **Correspondence** - number, referenceNumber, direction (incoming|outgoing|internal), type (letter|memorandum|directive|circular|report|request|complaint|notification|other), status (Draft|Registered|InProgress|PendingSignature|Approved|Sent|Received|Replied|Completed|Rejected|Archived|Cancelled), priority (Low|Normal|High|Urgent), confidentiality (Public|Internal|Confidential|Secret), subject, summary, content, language, keywords, registeredAt/sentAt/receivedAt/dueDate/completedAt/archivedAt, threadKey, ai, history. Relations: organization, createdBy, senderUnit, ownerUnit, assignedTo, category, template, replyTo/replies, attachments, tags, readByUsers, readByUnits; auto-generated routings, signatures, links, notifications.
+- **CorrespondenceRouting** - action (refer|cc|review|approve|sign|reply|resolve|complete|return), status (pending|in_progress|done|rejected|cancelled|overdue), sequence, instruction, dueDate, isUrgent, isBlocking, readAt/decidedAt/completedAt, comment. Relations: correspondence, fromUnit/fromUser, toUnit/toUser, parentRouting/childRoutings, attachments.
+- **CorrespondenceSignature** - role (author|reviewer|approver|signer|witness), status (pending|signed|rejected), order, comment, signedAt, signatureHash. Relations: correspondence, user, unit.
+- **CorrespondenceTemplate** - name, enName, description, subjectTemplate, bodyTemplate, direction, type, defaultPriority/defaultConfidentiality, variables[] (key/label/type/required/defaultValue/source), isActive, version. Relations: organization, createdBy, category.
+- **CorrespondenceCategory** - name, enName, description, keywords, defaultPriority/defaultConfidentiality, isActive. Relations: organization, createdBy, parentCategory/subCategories, defaultAssigneeUnit.
+- **CorrespondenceRule** - name, description, isActive, priority, trigger (on_create|on_register|on_receive|on_refer|on_status_change|on_event|scheduled), conditions[] (field/operator/value/valueType), actions[] (type/params), stopOnMatch. Relations: organization, createdBy, category.
+- **CorrespondenceLink** - entityType, entityId, relation, autoCreated, note, snapshot. Relations: correspondence, createdBy.
+- **CorrespondenceNotification** - channel (in_app|email|sms), status (pending|sent|read|failed), title, body, payload, dedupeKey, readAt/sentAt, error. Relations: user, correspondence, routing.
+- **CorrespondenceSequence** - key, prefix, year, current, padding. Relations: organization. Unique index on (organization, key); backs human-readable numbers.
+
+**Actions**
+
+- `correspondence`: add, get, gets, update, updateRelations, remove, count, register, send, receive, refer, reply, assign, markRead, classify, suggestRouting, linkEntity, getLinkedContext, getInbox, getOutbox, getThread, getTimeline, getStats, complete, archive, cancel, bulkAction, createDraftPurchasingRequest, runAutomation.
+- `correspondenceRouting`: add, get, gets, update, remove, count, markRead, decide, complete, getMyTasks.
+- `correspondenceSignature`: add, get, gets, sign, reject, count.
+- `correspondenceTemplate`: add, get, gets, update, updateRelations, remove, count, renderPreview, duplicate, activate.
+- `correspondenceCategory`: add, get, gets, update, updateRelations, remove, count.
+- `correspondenceRule`: add, get, gets, update, remove, count, test, activate.
+- `correspondenceLink`: add, get, gets, remove, count.
+- `correspondenceNotification`: get, gets, markRead, markAllRead, count, dispatch.
+
+**Lifecycle:** `Draft → Registered → InProgress → PendingSignature → Approved → Sent/Received → Replied/Completed → Archived`; `Cancelled` is a side path to `Archived`. Outgoing enters `Sent` only from `Approved`; internal never enters `Sent`; `Archived` is terminal and, like `Cancelled`, read-only.
+
+**Automation, notifications, AI, scheduler:** rules are evaluated per trigger with ANDed conditions, ordered actions, and optional `stopOnMatch`; rule failures never break primary writes. In-app notifications are always persisted (email/SMS adapters may no-op) and `dedupeKey` keeps reminders idempotent. AI is rule-based by default; `remote` uses the configured endpoint. The optional scheduler sweeps organizations to mark overdue routings and run scheduled rules; `runAutomation` does the same for one organization. Existing domains emit event hooks that may create correspondence through active `on_event` rules.
+
+**Authorization / confidentiality:** Manager/Admin bypass scope and feature checks. OrgHead is organization-scoped, UnitHead is unit-plus-descendants scoped, Employee/Ordinary are participant-scoped and feature-gated (`canManageCorrespondence`, `canDispatchCorrespondence`, `canArchiveCorrespondence`, `canViewCorrespondenceReports`, `canUseCorrespondenceAI`, etc.). Every write loads the target and compares organization/ownerUnit/senderUnit/createdBy/assignedTo; payload scopes are never trusted. `Confidential` is limited to participants, owner unit head, org head, and Manager/Admin. `Secret` is limited to named sender/recipient users, org head, and Manager/Admin; notifications do not fan out Secret letters to unit heads, external dispatch fails, and remote AI refuses Secret content.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `CORRESPONDENCE_AI_PROVIDER` | `rule-based` | `rule-based` or `remote`. |
+| `CORRESPONDENCE_AI_URL` | — | Remote AI endpoint. |
+| `CORRESPONDENCE_AI_API_KEY` | — | Remote AI API key. |
+| `CORRESPONDENCE_AI_MODEL` | — | Remote AI model name. |
+| `CORRESPONDENCE_EVENTS_ENABLED` | `true` | Enables event hooks from existing domains. |
+| `CORRESPONDENCE_SCHEDULER` | `false` | Starts the interval scheduler at boot. |
+| `CORRESPONDENCE_SCHEDULER_INTERVAL_MS` | `300000` | Scheduler interval in milliseconds. |
+| `CORRESPONDENCE_NOTIFICATION_RETENTION_DAYS` | unset | Positive value creates a TTL index for notifications. |
+
 ### Organization Hierarchy
 
 The system implements a 2-level hierarchical structure (Department was eliminated):

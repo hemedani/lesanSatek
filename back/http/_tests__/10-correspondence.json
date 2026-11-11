@@ -1,0 +1,188 @@
+[
+  {
+    "id": "corr-add-outgoing",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"add\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"referenceNumber\": 1, \"direction\": 1, \"type\": 1, \"status\": 1, \"priority\": 1, \"confidentiality\": 1, \"subject\": 1, \"summary\": 1, \"content\": 1, \"language\": 1, \"keywords\": 1, \"threadKey\": 1, \"registeredAt\": 1, \"sentAt\": 1, \"receivedAt\": 1, \"dueDate\": 1, \"completedAt\": 1, \"archivedAt\": 1, \"lastActionAt\": 1, \"createdAt\": 1, \"senderUnit\": {\"_id\": 1, \"name\": 1}, \"ownerUnit\": {\"_id\": 1, \"name\": 1}, \"routings\": {\"_id\": 1, \"action\": 1, \"status\": 1}}, \"set\": {\"activeRoleId\": \"\", \"organizationId\": \"{orgId}\", \"direction\": \"outgoing\", \"type\": \"letter\", \"priority\": \"High\", \"confidentiality\": \"Internal\", \"subject\": \"Quarterly Procurement Correspondence\", \"summary\": \"Outgoing letter for the quarterly procurement cycle\", \"content\": \"Please find the attached summary of the quarterly procurement cycle.\", \"language\": \"en\", \"keywords\": [\"procurement\", \"quarterly\"], \"sender\": {\"kind\": \"internal\", \"unitId\": \"{unitId}\", \"userId\": \"{userId}\"}, \"recipients\": [{\"kind\": \"to\", \"unitId\": \"{warehouseUnitId}\"}], \"senderUnitId\": \"{unitId}\", \"ownerUnitId\": \"{unitId}\", \"referenceNumber\": \"OUT-2026-0001\", \"dueDate\": \"2026-12-31T00:00:00.000Z\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "correspondenceId",
+        "value": "[body][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-register",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"register\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"registeredAt\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{correspondenceId}\", \"date\": \"2026-11-11T00:00:00.000Z\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "number",
+        "value": "[body][number]"
+      }
+    ]
+  },
+  {
+    "id": "corr-refer",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"refer\", \"details\": {\"get\": {\"_id\": 1, \"status\": 1, \"routings\": {\"_id\": 1, \"action\": 1, \"status\": 1, \"isBlocking\": 1, \"toUnit\": {\"_id\": 1, \"name\": 1}, \"toUser\": {\"_id\": 1}}}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{correspondenceId}\", \"routings\": [{\"toUnitId\": \"{warehouseUnitId}\", \"toUserId\": \"{userId}\", \"action\": \"approve\", \"instruction\": \"Please review and approve the outgoing letter\", \"dueDate\": \"2026-11-20T00:00:00.000Z\", \"isUrgent\": false, \"isBlocking\": false}], \"comment\": \"Routed for warehouse review\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "routingId",
+        "value": "[body][routings][0][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-routing-decide",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondenceRouting\", \"act\": \"decide\", \"details\": {\"get\": {\"_id\": 1, \"action\": 1, \"status\": 1, \"decidedAt\": 1, \"comment\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{routingId}\", \"decision\": \"approve\", \"comment\": \"Approved by warehouse\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "routingStatus",
+        "value": "[body][status]"
+      }
+    ]
+  },
+  {
+    "id": "corr-signature-add",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondenceSignature\", \"act\": \"add\", \"details\": {\"get\": {\"_id\": 1, \"role\": 1, \"status\": 1, \"order\": 1, \"signedAt\": 1, \"user\": {\"_id\": 1}, \"correspondence\": {\"_id\": 1, \"status\": 1}}, \"set\": {\"activeRoleId\": \"\", \"correspondenceId\": \"{correspondenceId}\", \"userId\": \"{userId}\", \"role\": \"approver\", \"order\": 1, \"unitId\": \"{unitId}\", \"comment\": \"Final approval signature\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "signatureId",
+        "value": "[body][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-signature-sign",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondenceSignature\", \"act\": \"sign\", \"details\": {\"get\": {\"_id\": 1, \"role\": 1, \"status\": 1, \"order\": 1, \"signedAt\": 1, \"signatureHash\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{signatureId}\", \"comment\": \"Signed electronically\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "signatureStatus",
+        "value": "[body][status]"
+      }
+    ]
+  },
+  {
+    "id": "corr-send",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"send\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"sentAt\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{correspondenceId}\", \"note\": \"Dispatched to warehouse\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-add-incoming",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"add\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"referenceNumber\": 1, \"direction\": 1, \"type\": 1, \"status\": 1, \"priority\": 1, \"confidentiality\": 1, \"subject\": 1, \"summary\": 1, \"content\": 1, \"language\": 1, \"keywords\": 1, \"threadKey\": 1, \"registeredAt\": 1, \"sentAt\": 1, \"receivedAt\": 1, \"dueDate\": 1, \"completedAt\": 1, \"archivedAt\": 1, \"lastActionAt\": 1, \"createdAt\": 1, \"senderUnit\": {\"_id\": 1, \"name\": 1}, \"ownerUnit\": {\"_id\": 1, \"name\": 1}, \"routings\": {\"_id\": 1, \"action\": 1, \"status\": 1}}, \"set\": {\"activeRoleId\": \"\", \"organizationId\": \"{orgId}\", \"direction\": \"incoming\", \"type\": \"letter\", \"priority\": \"Normal\", \"confidentiality\": \"Internal\", \"subject\": \"Incoming Supplier Letter\", \"content\": \"The supplier confirms the delivery schedule for the next quarter.\", \"language\": \"en\", \"sender\": {\"kind\": \"external\", \"external\": {\"name\": \"Supplier Contact\", \"organizationName\": \"Acme Supplies\", \"email\": \"supplier@example.com\", \"phone\": \"+982100000000\", \"referenceNumber\": \"SUP-7788\"}}, \"recipients\": [{\"kind\": \"to\", \"unitId\": \"{unitId}\"}], \"senderUnitId\": \"{warehouseUnitId}\", \"ownerUnitId\": \"{unitId}\", \"referenceNumber\": \"IN-SUP-7788\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "incomingId",
+        "value": "[body][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-register-incoming",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"register\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"registeredAt\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{incomingId}\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "incomingNumber",
+        "value": "[body][number]"
+      }
+    ]
+  },
+  {
+    "id": "corr-receive",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"receive\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"receivedAt\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{incomingId}\", \"note\": \"Received by procurement unit\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-reply",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"reply\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"subject\": 1, \"direction\": 1, \"status\": 1, \"threadKey\": 1, \"replyTo\": {\"_id\": 1, \"number\": 1}, \"createdBy\": {\"_id\": 1}}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{incomingId}\", \"subject\": \"Re: Incoming Supplier Letter\", \"content\": \"Thank you, the delivery schedule is acknowledged.\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "replyId",
+        "value": "[body][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-archive",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"archive\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"archivedAt\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{correspondenceId}\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-get-inbox",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"getInbox\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"direction\": 1, \"subject\": 1, \"priority\": 1}, \"set\": {\"activeRoleId\": \"\", \"page\": 1, \"limit\": 10, \"filter\": \"all\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-get-stats",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"getStats\", \"details\": {\"set\": {\"activeRoleId\": \"\", \"organizationId\": \"{orgId}\", \"fromDate\": \"2026-01-01T00:00:00.000Z\", \"toDate\": \"2026-12-31T23:59:59.999Z\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-run-automation",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"runAutomation\", \"details\": {\"set\": {\"activeRoleId\": \"\", \"organizationId\": \"{orgId}\", \"dueSoonDays\": 3}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-rule-add",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondenceRule\", \"act\": \"add\", \"details\": {\"get\": {\"_id\": 1, \"name\": 1, \"trigger\": 1, \"isActive\": 1, \"priority\": 1, \"conditions\": 1, \"actions\": 1}, \"set\": {\"activeRoleId\": \"\", \"organizationId\": \"{orgId}\", \"name\": \"Prioritise incoming supplier mail\", \"description\": \"Raise priority for incoming supplier correspondence\", \"isActive\": true, \"priority\": 10, \"trigger\": \"on_create\", \"conditions\": [{\"field\": \"direction\", \"operator\": \"equals\", \"value\": \"incoming\", \"valueType\": \"string\"}], \"actions\": [{\"type\": \"set_priority\", \"params\": {\"priority\": \"High\"}}], \"stopOnMatch\": false}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "ruleId",
+        "value": "[body][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-notification-gets",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondenceNotification\", \"act\": \"gets\", \"details\": {\"get\": {\"_id\": 1, \"channel\": 1, \"status\": 1, \"title\": 1, \"readAt\": 1, \"createdAt\": 1, \"correspondence\": {\"_id\": 1, \"number\": 1}, \"routing\": {\"_id\": 1, \"status\": 1}}, \"set\": {\"activeRoleId\": \"\", \"userId\": \"{userId}\", \"unread\": true, \"correspondenceId\": \"{correspondenceId}\", \"page\": 1, \"limit\": 5}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "notificationId",
+        "value": "[body][0][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-notification-mark-read",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondenceNotification\", \"act\": \"markRead\", \"details\": {\"get\": {\"_id\": 1, \"status\": 1, \"readAt\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{notificationId}\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-link-entity",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"linkEntity\", \"details\": {\"get\": {\"_id\": 1, \"entityType\": 1, \"entityId\": 1, \"relation\": 1, \"autoCreated\": 1, \"note\": 1, \"correspondence\": {\"_id\": 1, \"number\": 1}}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{incomingId}\", \"entityType\": \"unit\", \"entityId\": \"{unitId}\", \"relation\": \"reference\", \"note\": \"Incoming supplier letter is filed under the procurement unit\"}}}}",
+    "repeat": 1,
+    "captures": [
+      {
+        "key": "linkId",
+        "value": "[body][_id]"
+      }
+    ]
+  },
+  {
+    "id": "corr-get-timeline",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"getTimeline\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"status\": 1, \"subject\": 1, \"history\": 1}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{correspondenceId}\"}}}}",
+    "repeat": 1,
+    "captures": []
+  },
+  {
+    "id": "corr-get-thread",
+    "bodyHeaders": "{\"headers\": {\"Content-Type\": \"application/json\", \"Authorization\": \"{token}\"}, \"body\": {\"service\": \"main\", \"model\": \"correspondence\", \"act\": \"getThread\", \"details\": {\"get\": {\"_id\": 1, \"number\": 1, \"subject\": 1, \"direction\": 1, \"status\": 1, \"replyTo\": {\"_id\": 1, \"number\": 1}}, \"set\": {\"activeRoleId\": \"\", \"_id\": \"{incomingId}\"}}}}",
+    "repeat": 1,
+    "captures": []
+  }
+]
