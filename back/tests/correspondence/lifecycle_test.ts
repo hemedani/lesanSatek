@@ -50,6 +50,8 @@ const {
   cancelCorrespondence,
   markCorrespondenceRead,
   bulkCorrespondenceAction,
+  replyToCorrespondence,
+  getCorrespondenceThread,
 } = await import("../../src/correspondence/service.ts");
 
 const { createCorrespondenceIndexes } = await import("../../models/mod.ts");
@@ -630,6 +632,136 @@ Deno.test("correspondence lifecycle services (integration)", async (t) => {
         });
         assertEquals(idOf(reassigned?.ownerUnit as Doc), unitA2);
         assertEquals(idOf(reassigned?.assignedTo as Doc), idOf(authorDoc));
+      },
+    );
+
+    let threadRootId = "";
+    let threadReplyId = "";
+
+    await t.step(
+      "reply creates a Draft with inherited metadata and linkage",
+      async () => {
+        const original = await createDraft({
+          direction: "incoming",
+          subject: `Thread root ${RUN_ID}`,
+        });
+        threadRootId = idOf(original);
+
+        const reply = await replyToCorrespondence(authorActor, {
+          _id: threadRootId,
+          content: "Reply body",
+        }) as Doc;
+        threadReplyId = idOf(reply);
+
+        assertEquals(reply?.status, "Draft");
+        assertEquals(reply?.direction, "outgoing");
+        assertEquals(reply?.type, original.type);
+        assertEquals(reply?.priority, original.priority);
+        assertEquals(reply?.confidentiality, original.confidentiality);
+        assertEquals(idOf(reply?.replyTo as Doc), threadRootId);
+        assertEquals(reply?.subject, `Re: ${String(original.subject)}`);
+        assertEquals(reply?.threadKey, threadRootId);
+
+        const refetchedOriginal = await correspondence.findOne({
+          filters: { _id: new ObjectId(threadRootId) },
+        });
+        assertEquals(refetchedOriginal?.threadKey, threadRootId);
+
+        const thread = await getCorrespondenceThread(authorActor, {
+          _id: threadRootId,
+          get: { _id: 1, subject: 1 },
+        });
+        assertEquals(
+          thread.map((row) => idOf(row)),
+          [threadRootId, threadReplyId],
+        );
+
+        const byKey = await getCorrespondenceThread(authorActor, {
+          threadKey: threadRootId,
+          get: { _id: 1 },
+        });
+        assertEquals(
+          byKey.map((row) => idOf(row)),
+          [threadRootId, threadReplyId],
+        );
+      },
+    );
+
+    await t.step(
+      "sending a reply marks the original Replied with history",
+      async () => {
+        await setStatus(threadRootId, "Received");
+        await setStatus(threadReplyId, "Approved");
+
+        const sent = await sendCorrespondence(authorActor, {
+          _id: threadReplyId,
+        });
+        assertEquals(sent?.status, "Sent");
+
+        const original = await correspondence.findOne({
+          filters: { _id: new ObjectId(threadRootId) },
+        });
+        assertEquals(original?.status, "Replied");
+        const history = original?.history as Doc[];
+        assertEquals(history[history.length - 1].action, "replied");
+        assert(!original?.completedAt);
+        assert(!original?.archivedAt);
+      },
+    );
+
+    await t.step(
+      "reply rejects archived or cancelled originals",
+      async () => {
+        const archived = await createDraft({
+          subject: `Archived thread root ${RUN_ID}`,
+        });
+        await setStatus(idOf(archived), "Archived");
+        await assertRejects(
+          async () =>
+            await replyToCorrespondence(authorActor, {
+              _id: idOf(archived),
+            }),
+          Error,
+        );
+
+        const cancelled = await createDraft({
+          subject: `Cancelled thread root ${RUN_ID}`,
+        });
+        await setStatus(idOf(cancelled), "Cancelled");
+        await assertRejects(
+          async () =>
+            await replyToCorrespondence(authorActor, {
+              _id: idOf(cancelled),
+            }),
+          Error,
+        );
+      },
+    );
+
+    await t.step(
+      "reply rejects out-of-scope actors",
+      async () => {
+        const foreignDoc = await createUser({
+          label: "foreign-replier",
+          role: employeeRole,
+          features: ["canManageCorrespondence"],
+          unitIds: [unitC],
+          organizationIds: [organizationC],
+        });
+        const foreignActor = actor(
+          foreignDoc,
+          employeeRole,
+          [unitC],
+          [organizationC],
+        );
+
+        await assertRejects(
+          async () =>
+            await replyToCorrespondence(foreignActor, {
+              _id: threadRootId,
+            }),
+          Error,
+        );
       },
     );
   } finally {

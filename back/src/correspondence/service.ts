@@ -107,6 +107,7 @@ export type CorrespondenceRelationInput = {
   categoryId?: string;
   templateId?: string;
   replyToId?: string;
+  threadKey?: string;
   attachmentIds?: string[];
   tagIds?: string[];
   referenceNumber?: string;
@@ -692,6 +693,7 @@ export const createCorrespondence = async (
     referenceNumber: input.referenceNumber,
     registeredAt: input.registerNow ? registeredAt ?? now : registeredAt,
     dueDate: toDate(input.dueDate),
+    threadKey: input.threadKey,
     history,
     lastActionAt: now,
   });
@@ -789,6 +791,110 @@ export const loadCorrespondenceForActor = async (
   });
 
   return projected ?? doc;
+};
+
+const replyDirectionFor = (
+  direction: unknown,
+): CorrespondenceDirection => {
+  switch (direction) {
+    case "incoming":
+      return "outgoing";
+    case "outgoing":
+    case "internal":
+      return "internal";
+    default:
+      return "internal";
+  }
+};
+
+const replySubjectFor = (
+  originalSubject: unknown,
+  providedSubject: string | undefined,
+): string => {
+  if (providedSubject !== undefined) return providedSubject;
+
+  const subject = typeof originalSubject === "string" ? originalSubject : "";
+  return /^re:\s*/i.test(subject) ? subject : `Re: ${subject}`;
+};
+
+export const replyToCorrespondence = async (
+  actor: CorrespondenceActor,
+  input: ReplyCorrespondenceInput,
+): Promise<Record<string, unknown> | null> => {
+  const original = await loadCorrespondenceForActor(actor, input._id);
+
+  const status = String(original.status ?? "");
+  if (status === "Archived" || status === "Cancelled") {
+    return throwError(
+      "Cannot reply to archived or cancelled correspondence",
+    );
+  }
+
+  const organizationId = normalizeId(
+    (original.organization as { _id?: unknown } | null)?._id,
+  );
+  const originalId = normalizeId(original._id);
+  if (!organizationId || !originalId) return throwError(FORBIDDEN);
+
+  const originalOwnerUnitId = relationIdOf(original, "ownerUnit");
+  const originalSenderUnitId = relationIdOf(original, "senderUnit");
+  const fallbackUnitId = userUnitIds(actor.user)[0] ?? undefined;
+  const senderUnitId = originalOwnerUnitId ?? originalSenderUnitId ??
+    fallbackUnitId;
+  const ownerUnitId = originalOwnerUnitId ?? originalSenderUnitId ??
+    fallbackUnitId;
+
+  await assertCanCreateCorrespondence(
+    actor,
+    organizationId,
+    senderUnitId,
+    ownerUnitId,
+  );
+
+  const originalThreadKey = normalizeId(original.threadKey);
+  const threadKey = originalThreadKey ?? originalId;
+
+  const reply = await createCorrespondence(actor, {
+    organizationId,
+    direction: replyDirectionFor(original.direction),
+    type: typeof original.type === "string" ? original.type : undefined,
+    priority: typeof original.priority === "string"
+      ? original.priority
+      : undefined,
+    confidentiality: typeof original.confidentiality === "string"
+      ? original.confidentiality
+      : undefined,
+    subject: replySubjectFor(original.subject, input.subject),
+    content: input.content,
+    senderUnitId,
+    ownerUnitId,
+    assignedToId: relationIdOf(original, "assignedTo") ?? undefined,
+    categoryId: relationIdOf(original, "category") ?? undefined,
+    templateId: relationIdOf(original, "template") ?? undefined,
+    replyToId: originalId,
+    threadKey,
+    attachmentIds: input.attachmentIds,
+  });
+
+  const replyId = normalizeId(reply?._id);
+  if (!replyId) return reply;
+
+  const { correspondence } = await loadModels();
+
+  if (!originalThreadKey) {
+    const originalObjectId = toObjectId(originalId);
+    if (originalObjectId) {
+      await correspondence.findOneAndUpdate({
+        filter: { _id: originalObjectId },
+        update: { $set: { threadKey: originalId } },
+      });
+    }
+  }
+
+  return await correspondence.findOne({
+    filters: { _id: toObjectId(replyId) ?? undefined },
+    ...(input.get ? { projection: input.get } : {}),
+  });
 };
 
 export const getCorrespondenceById = async (
@@ -1402,6 +1508,14 @@ export type SendCorrespondenceInput = {
   get?: Record<string, unknown>;
 };
 
+export type ReplyCorrespondenceInput = {
+  _id: string;
+  subject?: string;
+  content?: string;
+  attachmentIds?: string[];
+  get?: Record<string, unknown>;
+};
+
 export type ReceiveCorrespondenceInput = {
   _id: string;
   note?: string;
@@ -1722,6 +1836,53 @@ export const sendCorrespondence = async (
     input.note !== undefined ? { note: input.note } : undefined,
     input.get,
   );
+
+  const replyToId = relationIdOf(doc, "replyTo");
+  if (replyToId) {
+    try {
+      const originalObjectId = toObjectId(replyToId);
+      if (originalObjectId) {
+        const { correspondence } = await loadModels();
+        const original = await correspondence.findOne({
+          filters: { _id: originalObjectId },
+        });
+        const originalStatus = String(original?.status ?? "");
+
+        if (
+          original &&
+          originalStatus !== "Replied" &&
+          originalStatus !== "Archived" &&
+          originalStatus !== "Cancelled"
+        ) {
+          try {
+            assertCorrespondenceTransition(
+              originalStatus as CorrespondenceStatus,
+              "Replied",
+              original.direction as CorrespondenceDirection,
+            );
+            const now = new Date();
+            await correspondence.findOneAndUpdate({
+              filter: { _id: originalObjectId },
+              update: {
+                $set: {
+                  status: "Replied",
+                  lastActionAt: now,
+                  updatedAt: now,
+                },
+                $push: {
+                  history: buildCorrespondenceHistoryEntry(actor, "replied"),
+                },
+              },
+            });
+          } catch {
+            // Original cannot move to Replied; sending the reply still succeeds.
+          }
+        }
+      }
+    } catch {
+      // Reply linkage must never fail sending.
+    }
+  }
 
   await safeNotifyStatusChanged(input._id, previousStatus, "Sent");
   await runCorrespondenceRulesGuarded(

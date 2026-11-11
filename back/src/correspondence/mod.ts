@@ -26,6 +26,7 @@ import { getThreadSetup } from "./getThread/mod.ts";
 import { getTimelineSetup } from "./getTimeline/mod.ts";
 import { getStatsSetup } from "./getStats/mod.ts";
 import { runAutomationSetup } from "./runAutomation/mod.ts";
+import { replySetup } from "./reply/mod.ts";
 
 export const correspondenceSetup = () => {
   addSetup();
@@ -56,4 +57,5 @@ export const correspondenceSetup = () => {
   getTimelineSetup();
   getStatsSetup();
   runAutomationSetup();
+  replySetup();
 };
