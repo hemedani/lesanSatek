@@ -4,6 +4,7 @@ import {
   budgetLine,
   paymentOrder,
   purchasingRequest,
+  unit,
 } from "../../../mod.ts";
 import {
   checkFinanceUnitAccess,
@@ -11,6 +12,8 @@ import {
 } from "../../../utils/checkFinanceUnitAccess.ts";
 import { getAuth } from "../../../utils/grantAccess.ts";
 import { recordPaymentAccounting } from "../../../utils/accountingEngine.ts";
+import { emitCorrespondenceEvent } from "../../../utils/correspondenceEvents.ts";
+import type { CorrespondenceUser } from "../../correspondence/service.ts";
 
 export const markPaidFn: ActFn = async (body) => {
   const { set, get } = body.details;
@@ -24,6 +27,7 @@ export const markPaidFn: ActFn = async (body) => {
     filters: { _id: new ObjectId(_id as string) },
     projection: {
       _id: 1,
+      title: 1,
       purchasingRequest: 1,
       amount: 1,
       payTo: { _id: 1 },
@@ -159,6 +163,7 @@ export const markPaidFn: ActFn = async (body) => {
   const prRefForAccounting =
     (order?.purchasingRequest as Record<string, unknown> | undefined)
       ?._id as string | undefined;
+  let eventOrganizationId: string | undefined;
 
   if (order && prRefForAccounting) {
     const prAccountingDoc = await purchasingRequest.findOne({
@@ -171,6 +176,7 @@ export const markPaidFn: ActFn = async (body) => {
         ?._id?.toString();
 
     if (organizationId) {
+      eventOrganizationId = organizationId;
       try {
         const { user } = await getAuth();
         await recordPaymentAccounting({
@@ -190,6 +196,63 @@ export const markPaidFn: ActFn = async (body) => {
         console.error("Failed to post payment journal entry", error);
       }
     }
+  }
+
+  if (!eventOrganizationId && order) {
+    try {
+      const financialUnitId =
+        (order.financialUnit as Record<string, unknown> | undefined)
+          ?._id?.toString();
+      if (financialUnitId) {
+        const financialUnitDoc = await unit.findOne({
+          filters: { _id: new ObjectId(financialUnitId) },
+          projection: { organization: { _id: 1 } },
+        }) as Record<string, unknown> | null;
+        eventOrganizationId = (financialUnitDoc?.organization as
+          | Record<string, unknown>
+          | undefined)
+          ?._id?.toString();
+      }
+    } catch {
+      // Organization resolution is best-effort.
+    }
+  }
+
+  try {
+    if (order) {
+      const { user, activeRole } = await getAuth();
+      const prId =
+        (order.purchasingRequest as Record<string, unknown> | undefined)
+          ?._id?.toString();
+      const title = typeof order.title === "string"
+        ? order.title
+        : String(order._id);
+
+      await emitCorrespondenceEvent({
+        event: "paymentOrder.paid",
+        organizationId: eventOrganizationId,
+        actorUserId: String(user._id),
+        actorUnitId: activeRole.scopeType === "unit"
+          ? activeRole.scopeId
+          : undefined,
+        entityType: "paymentOrder",
+        entityId: String(order._id),
+        subject: `Payment paid: ${title}`,
+        summary: `Payment order paid: ${title}`,
+        extra: {
+          purchasingRequestId: prId,
+          paymentOrderId: String(order._id),
+          amount: Number(order.amount) || 0,
+          status: "paid",
+        },
+        actor: {
+          activeRole,
+          user: user as unknown as CorrespondenceUser,
+        },
+      });
+    }
+  } catch {
+    // Correspondence automation must never break payment processing.
   }
 
   return result;

@@ -12,6 +12,8 @@ import { isScopeBypass } from "../../../utils/authzPolicy.ts";
 import { throwError } from "../../../utils/throwError.ts";
 import { assertUnitInActorScope } from "../../../utils/unitScope.ts";
 import { resolveProcessForPR } from "../../../utils/resolveProcess.ts";
+import { emitCorrespondenceEvent } from "../../../utils/correspondenceEvents.ts";
+import type { CorrespondenceUser } from "../../correspondence/service.ts";
 import {
   assertCanWritePurchasingRequest,
   loadPurchasingRequestForActor,
@@ -208,6 +210,30 @@ export const submitFn: ActFn = async (body) => {
     },
     projection: { _id: 1 },
   });
+
+  try {
+    const title = typeof pr.title === "string" ? pr.title : String(prId);
+    await emitCorrespondenceEvent({
+      event: "purchasingRequest.submitted",
+      organizationId,
+      actorUserId: String(user._id),
+      actorUnitId: requestingUnitId,
+      entityType: "purchasingRequest",
+      entityId: String(prId),
+      subject: `PR: ${title}`,
+      summary: `Purchasing request submitted: ${title}`,
+      extra: {
+        purchasingRequestId: String(prId),
+        status: "Pending",
+      },
+      actor: {
+        activeRole,
+        user: user as unknown as CorrespondenceUser,
+      },
+    });
+  } catch {
+    // Correspondence automation must never break submission.
+  }
 
   return await purchasingRequest.findOne({
     filters: { _id: prId },

@@ -20,6 +20,8 @@ import { recordGoodsReceiptAccounting } from "../../../utils/accountingEngine.ts
 import type { ScopeUser } from "../../../utils/readScope.ts";
 import { evaluateStepStatus } from "../../../utils/stepEvaluator.ts";
 import { assertUnitInOrganization } from "../../../utils/unitScope.ts";
+import { emitCorrespondenceEvent } from "../../../utils/correspondenceEvents.ts";
+import type { CorrespondenceUser } from "../../correspondence/service.ts";
 import { loadPurchasingRequestForActor } from "../../purchasingRequest/readScope.ts";
 
 export const addFn: ActFn = async (body) => {
@@ -746,6 +748,39 @@ export const addFn: ActFn = async (body) => {
     } catch (error) {
       console.error("Failed to post goods receipt journal entry", error);
     }
+  }
+
+  try {
+    await emitCorrespondenceEvent({
+      event: "goodsReceipt.completed",
+      organizationId: prOrganizationId,
+      actorUserId: String(user._id),
+      actorUnitId: receivingUnitId,
+      entityType: "goodsReceipt",
+      entityId: String(result._id),
+      subject: `Goods receipt: ${
+        (rest.receiptNumber as string) || String(result._id)
+      }`,
+      summary: purchasingRequestId
+        ? `Goods receipt completed for purchasing request ${purchasingRequestId}`
+        : "Goods receipt completed",
+      extra: {
+        purchasingRequestId: purchasingRequestId
+          ? String(purchasingRequestId)
+          : undefined,
+        goodsReceiptId: String(result._id),
+        receivingUnitId,
+        itemCount: items.length,
+      },
+      actor: activeRole
+        ? {
+          activeRole,
+          user: user as unknown as CorrespondenceUser,
+        }
+        : undefined,
+    });
+  } catch {
+    // Correspondence automation must never break goods receiving.
   }
 
   return result;

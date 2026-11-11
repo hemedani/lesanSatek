@@ -1115,6 +1115,8 @@ const loadRules = async (
   }).toArray();
 };
 
+export const loadActiveRules = loadRules;
+
 export const evaluateCorrespondenceRules = async (input: {
   organizationId: string;
   trigger: RuleTrigger;

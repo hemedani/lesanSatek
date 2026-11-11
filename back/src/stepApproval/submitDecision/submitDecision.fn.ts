@@ -1,19 +1,21 @@
 import { type ActFn, type Document, ObjectId } from "lesan";
 import {
-  stepApproval,
-  purchasingRequest,
-  processStep,
-  unit,
-  budgetLine,
   budgetEncumbrance,
+  budgetLine,
+  coreApp,
+  processStep,
+  purchasingRequest,
+  stepApproval,
   stuff,
   tenderOffer,
-  coreApp,
+  unit,
 } from "../../../mod.ts";
 import type { MyContext } from "@lib";
 import { throwError } from "../../../utils/throwError.ts";
 import { evaluateStepStatus } from "../../../utils/stepEvaluator.ts";
-
+import { emitCorrespondenceEvent } from "../../../utils/correspondenceEvents.ts";
+import type { ActiveRole } from "../../../utils/authzPolicy.ts";
+import type { CorrespondenceUser } from "../../correspondence/service.ts";
 
 export const submitDecisionFn: ActFn = async (body) => {
   const { set, get } = body.details;
@@ -30,7 +32,9 @@ export const submitDecisionFn: ActFn = async (body) => {
     budgetLineId,
   } = set;
 
-  const activeRole = (user.roles || []).find((r: { roleId: string }) => r.roleId === activeRoleId);
+  const activeRole = (user.roles || []).find((r: { roleId: string }) =>
+    r.roleId === activeRoleId
+  );
 
   let unitId = rawUnitId;
   if (!unitId) {
@@ -49,8 +53,15 @@ export const submitDecisionFn: ActFn = async (body) => {
   const requests = await purchasingRequest.aggregation({
     pipeline: [{ $match: { _id: prId } }],
     projection: {
-      _id: 1, status: 1, currentStep: 1,
-      selectionType: 1, selectedTenderOfferId: 1, quantity: 1,
+      _id: 1,
+      status: 1,
+      currentStep: 1,
+      selectionType: 1,
+      selectedTenderOfferId: 1,
+      quantity: 1,
+      title: 1,
+      organization: { _id: 1 },
+      requestingUnit: { _id: 1 },
       wareModel: { _id: 1, name: 1, enName: 1 },
       stuff: { _id: 1 },
       process: { _id: 1 },
@@ -109,7 +120,7 @@ export const submitDecisionFn: ActFn = async (body) => {
   }
 
   // Budget line validation for finance unit approvals
-  let resolvedBudgetLineId = budgetLineId as string | undefined;
+  const resolvedBudgetLineId = budgetLineId as string | undefined;
   let resolvedBudgetLineDoc: Record<string, unknown> | undefined;
 
   if (status === "approved") {
@@ -118,22 +129,34 @@ export const submitDecisionFn: ActFn = async (body) => {
       projection: { type: 1 },
     }).toArray();
 
-    const unitType = unitTypeDocs.length > 0 ? unitTypeDocs[0].type as string : "";
+    const unitType = unitTypeDocs.length > 0
+      ? unitTypeDocs[0].type as string
+      : "";
 
     if (unitType === "Finance") {
       if (!resolvedBudgetLineId) {
-        throwError("Budget line is required when approving from a finance unit");
+        throwError(
+          "Budget line is required when approving from a finance unit",
+        );
       }
 
       const prQuantity = (req.quantity as number) || 0;
       let unitPrice = 0;
 
-      if (req.selectionType === "stuff" && (req.stuff as Record<string, unknown>)?._id) {
+      if (
+        req.selectionType === "stuff" &&
+        (req.stuff as Record<string, unknown>)?._id
+      ) {
         const stuffObj = req.stuff as Record<string, unknown>;
         const stuffId = (stuffObj._id as Record<string, unknown>).toString();
         const stuffDocs = await stuff.aggregation({
           pipeline: [{ $match: { _id: new ObjectId(stuffId) } }],
-          projection: { price: 1, hasAbsolutePrice: 1, pricePercentage: 1, ware: { _id: 1, price: 1 } },
+          projection: {
+            price: 1,
+            hasAbsolutePrice: 1,
+            pricePercentage: 1,
+            ware: { _id: 1, price: 1 },
+          },
         }).toArray();
 
         if (stuffDocs.length > 0) {
@@ -141,14 +164,18 @@ export const submitDecisionFn: ActFn = async (body) => {
           if (s.hasAbsolutePrice) {
             unitPrice = (s.price as number) || 0;
           } else {
-            const warePrice = ((s.ware as Record<string, unknown>)?.price as number) || 0;
+            const warePrice =
+              ((s.ware as Record<string, unknown>)?.price as number) || 0;
             const percentage = (s.pricePercentage as number) || 0;
-            unitPrice = Math.round(warePrice * (1 + percentage / 100) * 100) / 100;
+            unitPrice = Math.round(warePrice * (1 + percentage / 100) * 100) /
+              100;
           }
         }
       } else if (req.selectedTenderOfferId) {
         const offerDocs = await tenderOffer.aggregation({
-          pipeline: [{ $match: { _id: new ObjectId(req.selectedTenderOfferId as string) } }],
+          pipeline: [{
+            $match: { _id: new ObjectId(req.selectedTenderOfferId as string) },
+          }],
           projection: { price: 1 },
         }).toArray();
         if (offerDocs.length > 0) {
@@ -189,7 +216,7 @@ export const submitDecisionFn: ActFn = async (body) => {
             amount: estimatedTotal,
             status: "reserved",
             referenceType: "purchasingRequest",
-            referenceId: (purchasingRequestId as string),
+            referenceId: purchasingRequestId as string,
             description: "Auto-reserved from Finance step approval",
           },
           projection: { _id: 1 },
@@ -207,7 +234,12 @@ export const submitDecisionFn: ActFn = async (body) => {
 
         const blEnc = await budgetLine.findOne({
           filters: { _id: new ObjectId(resolvedBudgetLineId) },
-          projection: { _id: 1, totalEncumbered: 1, totalAllocated: 1, totalSpent: 1 },
+          projection: {
+            _id: 1,
+            totalEncumbered: 1,
+            totalAllocated: 1,
+            totalSpent: 1,
+          },
         }) as Record<string, unknown>;
 
         if (blEnc) {
@@ -219,7 +251,8 @@ export const submitDecisionFn: ActFn = async (body) => {
             update: {
               $inc: { totalEncumbered: estimatedTotal },
               $set: {
-                remainingBudget: currentAllocated - (currentEncumbered + estimatedTotal) - currentSpent,
+                remainingBudget: currentAllocated -
+                  (currentEncumbered + estimatedTotal) - currentSpent,
                 updatedAt: now,
               },
             },
@@ -348,12 +381,14 @@ export const submitDecisionFn: ActFn = async (body) => {
               by: user._id.toString(),
               name: `${user.first_name} ${user.last_name}`,
               at: now,
-              role: activeRole ? {
-                id: activeRole.roleId,
-                name: activeRole.name,
-                scopeType: activeRole.scopeType,
-                scopeId: activeRole.scopeId,
-              } : { id: "", name: "" },
+              role: activeRole
+                ? {
+                  id: activeRole.roleId,
+                  name: activeRole.name,
+                  scopeType: activeRole.scopeType,
+                  scopeId: activeRole.scopeId,
+                }
+                : { id: "", name: "" },
             },
             unit: { _id: unitId, name: step.name },
             details: {
@@ -362,7 +397,9 @@ export const submitDecisionFn: ActFn = async (body) => {
               stepType,
               unitId,
               comment: comment || "",
-              ...(resolvedBudgetLineDoc ? { budgetLine: resolvedBudgetLineDoc } : {}),
+              ...(resolvedBudgetLineDoc
+                ? { budgetLine: resolvedBudgetLineDoc }
+                : {}),
             },
           },
         },
@@ -386,11 +423,13 @@ export const submitDecisionFn: ActFn = async (body) => {
 
     if (nextStepIndex < steps.length) {
       const nextStep = steps[nextStepIndex];
-      const nextUnitIds = [...new Set<string>(
-        nextStep.assigneeGroups.flatMap(
-          (g: { unitIds: string[] }) => g.unitIds,
+      const nextUnitIds = [
+        ...new Set<string>(
+          nextStep.assigneeGroups.flatMap(
+            (g: { unitIds: string[] }) => g.unitIds,
+          ),
         ),
-      )];
+      ];
       for (const nuId of nextUnitIds) {
         await stepApproval.insertOne({
           doc: { status: "pending" },
@@ -431,12 +470,14 @@ export const submitDecisionFn: ActFn = async (body) => {
                 by: user._id.toString(),
                 name: `${user.first_name} ${user.last_name}`,
                 at: now,
-                role: activeRole ? {
-                  id: activeRole.roleId,
-                  name: activeRole.name,
-                  scopeType: activeRole.scopeType,
-                  scopeId: activeRole.scopeId,
-                } : { id: "", name: "" },
+                role: activeRole
+                  ? {
+                    id: activeRole.roleId,
+                    name: activeRole.name,
+                    scopeType: activeRole.scopeType,
+                    scopeId: activeRole.scopeId,
+                  }
+                  : { id: "", name: "" },
               },
               unit: { _id: unitId, name: step.name },
               details: {
@@ -446,7 +487,9 @@ export const submitDecisionFn: ActFn = async (body) => {
                 unitId,
                 comment: comment || "",
                 pendingFinalization: true,
-                ...(resolvedBudgetLineDoc ? { budgetLine: resolvedBudgetLineDoc } : {}),
+                ...(resolvedBudgetLineDoc
+                  ? { budgetLine: resolvedBudgetLineDoc }
+                  : {}),
               },
             },
           },
@@ -466,12 +509,14 @@ export const submitDecisionFn: ActFn = async (body) => {
               by: user._id.toString(),
               name: `${user.first_name} ${user.last_name}`,
               at: now,
-              role: activeRole ? {
-                id: activeRole.roleId,
-                name: activeRole.name,
-                scopeType: activeRole.scopeType,
-                scopeId: activeRole.scopeId,
-              } : { id: "", name: "" },
+              role: activeRole
+                ? {
+                  id: activeRole.roleId,
+                  name: activeRole.name,
+                  scopeType: activeRole.scopeType,
+                  scopeId: activeRole.scopeId,
+                }
+                : { id: "", name: "" },
             },
             unit: { _id: unitId, name: step.name },
             details: {
@@ -486,6 +531,54 @@ export const submitDecisionFn: ActFn = async (body) => {
       },
       projection: { _id: 1 },
     });
+  }
+
+  const decisionEvent = status === "approved"
+    ? "purchasingRequest.stepApproved" as const
+    : status === "rejected"
+    ? "purchasingRequest.stepRejected" as const
+    : undefined;
+
+  if (decisionEvent) {
+    try {
+      const organizationRef =
+        (req.organization as Record<string, unknown> | undefined)?._id;
+      const organizationId = organizationRef
+        ? String(organizationRef)
+        : undefined;
+      const prTitle = typeof req.title === "string" ? req.title : String(prId);
+
+      await emitCorrespondenceEvent({
+        event: decisionEvent,
+        organizationId,
+        actorUserId: String(user._id),
+        actorUnitId: String(unitId),
+        entityType: "purchasingRequest",
+        entityId: String(prId),
+        subject: `PR: ${prTitle}`,
+        summary: `${
+          decisionEvent === "purchasingRequest.stepApproved"
+            ? "Approved"
+            : "Rejected"
+        } at step ${step.name}`,
+        extra: {
+          purchasingRequestId: String(prId),
+          processStepId: String(psId),
+          status,
+          comment: comment || "",
+        },
+        ...(activeRole
+          ? {
+            actor: {
+              activeRole: activeRole as unknown as ActiveRole,
+              user: user as unknown as CorrespondenceUser,
+            },
+          }
+          : {}),
+      });
+    } catch {
+      // Correspondence automation must never break the decision.
+    }
   }
 
   return approvalResult;
