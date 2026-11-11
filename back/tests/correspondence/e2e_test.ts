@@ -271,8 +271,6 @@ const countRoutingNotifications = async (
 };
 
 Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
-  await createCorrespondenceIndexes();
-
   const managerRole: ActiveRole = {
     roleId: crypto.randomUUID(),
     name: "Manager",
@@ -372,6 +370,8 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
   let replySignatureId = "";
 
   try {
+    await createCorrespondenceIndexes();
+
     await t.step("outgoing draft is created without a number", async () => {
       const draft = await createCorrespondence(authorActor, {
         organizationId: organizationA,
@@ -424,12 +424,17 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
       assertEquals(referred.status, "InProgress");
       assert(actionsOf(referred).includes("referred"));
 
-      const rows = await listRoutings(managerActor, {
+      const rows = await listRoutings(authorActor, {
         correspondenceId: outgoingId,
       }) as Doc[];
       assertEquals(rows.length, 2);
       assert(rows.every((row) => row.status === "pending"));
       assert(rows.every((row) => row.isBlocking === true));
+      assertEquals(rows.map((row) => Number(row.sequence)), [1, 2]);
+      assert(
+        rows.every((row) => row.action === "approve"),
+        "routing action should be approve",
+      );
 
       const toUnit2 = rows.find((row) => idOf(row.toUnit as Doc) === unitA2);
       const toUnit3 = rows.find((row) => idOf(row.toUnit as Doc) === unitA3);
@@ -450,7 +455,7 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
     await t.step(
       "one blocking decision keeps the outgoing letter in progress",
       async () => {
-        const rows = await listRoutings(managerActor, {
+        const rows = await listRoutings(authorActor, {
           correspondenceId: outgoingId,
         }) as Doc[];
         const toUnit2 = rows.find((row) => idOf(row.toUnit as Doc) === unitA2);
@@ -499,7 +504,7 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
     await t.step(
       "the last blocking decision does not complete a pending signature",
       async () => {
-        const rows = await listRoutings(managerActor, {
+        const rows = await listRoutings(authorActor, {
           correspondenceId: outgoingId,
         }) as Doc[];
         const toUnit3 = rows.find((row) => idOf(row.toUnit as Doc) === unitA3);
@@ -574,7 +579,7 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
       assert(archived.archivedAt);
       assertEquals(lastActionOf(archived), "archived");
 
-      await assertRejects(
+      const updateError = await assertRejects(
         async () =>
           await updateCorrespondence(authorActor, {
             _id: outgoingId,
@@ -582,12 +587,14 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
           }),
         Error,
       );
+      assert(/not editable/i.test(updateError.message));
 
-      await assertRejects(
+      const replyError = await assertRejects(
         async () =>
           await replyToCorrespondence(authorActor, { _id: outgoingId }),
         Error,
       );
+      assert(/archived or cancelled/i.test(replyError.message));
 
       const history = actionsOf(archived);
       for (
@@ -696,10 +703,12 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
 
         assertEquals(referred.status, "InProgress");
 
-        const rows = await listRoutings(managerActor, {
+        const rows = await listRoutings(authorActor, {
           correspondenceId: replyId,
         }) as Doc[];
         assertEquals(rows.length, 1);
+        assertEquals(rows[0].action, "approve");
+        assertEquals(Number(rows[0].sequence), 1);
         assert(
           await countRoutingNotifications(idOf(rows[0]), targetHead3Id) > 0,
         );
@@ -735,7 +744,10 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
 
         assertEquals(signed.status, "signed");
         assert(signed.signedAt);
-        assert(signed.signatureHash);
+        assert(
+          /^[a-f0-9]{64}$/.test(String(signed.signatureHash)),
+          `unexpected reply signature hash ${signed.signatureHash}`,
+        );
         assertEquals((await fetchCorrespondence(replyId))?.status, "Approved");
 
         const sent = await sendCorrespondence(authorActor, {
@@ -868,8 +880,72 @@ Deno.test("correspondence end-to-end lifecycle (integration)", async (t) => {
 
       const replyStatuses = await statusNotifications(replyId, authorId);
       assert(replyStatuses.includes("Registered"));
+      assert(replyStatuses.includes("InProgress"));
+      assert(replyStatuses.includes("PendingSignature"));
+      assert(replyStatuses.includes("Approved"));
       assert(replyStatuses.includes("Sent"));
     });
+
+    await t.step(
+      "a single blocking routing approval auto-completes an isolated letter",
+      async () => {
+        const draft = await createCorrespondence(authorActor, {
+          organizationId: organizationA,
+          direction: "outgoing",
+          type: "letter",
+          priority: "Normal",
+          confidentiality: "Internal",
+          subject: "E2E isolated outgoing C",
+          content: "Isolated outgoing body",
+          senderUnitId: unitA,
+          ownerUnitId: unitA,
+        }) as Doc;
+
+        const isolatedId = idOf(draft);
+
+        const registered = await registerCorrespondence(authorActor, {
+          _id: isolatedId,
+        }) as Doc;
+        assertEquals(registered.status, "Registered");
+        assert(/^OUT-\d{4}-\d{6}$/.test(String(registered.number)));
+
+        const referred = await referCorrespondence(authorActor, {
+          _id: isolatedId,
+          comment: "Route the isolated letter",
+          routings: [
+            { toUnitId: unitA2, action: "approve", isBlocking: true },
+          ],
+        }) as Doc;
+        assertEquals(referred.status, "InProgress");
+
+        const rows = await listRoutings(authorActor, {
+          correspondenceId: isolatedId,
+        }) as Doc[];
+        assertEquals(rows.length, 1);
+        assertEquals(rows[0].action, "approve");
+        assertEquals(Number(rows[0].sequence), 1);
+
+        const decided = await decideRouting(targetHead2Actor, {
+          _id: idOf(rows[0]),
+          decision: "approve",
+          comment: "Isolated letter approved",
+        }) as Doc;
+        assertEquals(decided.status, "done");
+        assert(decided.decidedAt);
+
+        const completed = await fetchCorrespondence(isolatedId);
+        assertEquals(completed?.status, "Completed");
+        assert(completed?.completedAt);
+        assertEquals(lastActionOf(completed), "completed");
+
+        const last = (completed?.history as Doc[]).slice(-1)[0];
+        const details = last.details as Doc | undefined;
+        assertEquals(details?.source, "routing");
+
+        const statuses = await statusNotifications(isolatedId, authorId);
+        assert(statuses.includes("Completed"));
+      },
+    );
 
     await t.step("registered numbers stay unique and sequential", async () => {
       assertEquals(
