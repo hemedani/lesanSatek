@@ -22,6 +22,8 @@ The correspondence domain models official letters and documents moving through a
 | **CorrespondenceNotification** | `channel`, `status`, `title`, `body`, `payload`, `dedupeKey`, `readAt`, `sentAt`, `error` | `user`, `correspondence`, `routing` |
 | **CorrespondenceSequence** | `key`, `prefix`, `year`, `current`, `padding` | `organization` |
 
+The `ai` field is reserved in the schema; this branch wires the AI provider/classification plumbing but does not persist enrichment into `ai`.
+
 ### Enumerations used by the samples
 
 - `direction`: `incoming` | `outgoing` | `internal`
@@ -38,33 +40,42 @@ The correspondence domain models official letters and documents moving through a
 ## Lifecycle
 
 ```
-Draft ──register──► Registered
+Draft ──register──► Registered ──refer──► InProgress ──signature add──► PendingSignature
+                        │                     │                              │
+                        │                     └────── signature add ──────────┘
+                        │                                                    │
+                        │                                                all signed
+                        │                                                    ▼
+                        │                                                Approved
+                        │                                                    │
+                        │                                    outgoing: send ──┘
+                        │                                                    ▼
+                        │                                                  Sent ──archive──► Archived
+                        │                                                    │
+                        │                                   reply draft sent   │
+                        │                                                    ▼
+                        │                                                 Replied
                         │
-                refer ──┴──► InProgress
-                        │        │
-        signature add ──┴────────┴──► PendingSignature
-                                          │
-                                    all signed
-                                          ▼
-                                      Approved
-                                          │
-                       outgoing ──send───► Sent ──reply──► Replied
-                       incoming ──receive► Received ─reply► Replied
-                                          │
-                                    complete
-                                          ▼
-                                      Completed ──archive──► Archived
-Draft / Registered / InProgress / PendingSignature / Approved / Sent / Received / Rejected
+                        │  incoming: receive
+                        └──────────────────► Received ──refer──► InProgress
+                                                  │
+                                                  └──reply draft sent──► Replied
+
+InProgress / Approved / Sent / Received / Replied ──complete──► Completed ──archive──► Archived
+Registered / Sent / Received / Replied / Rejected ──archive──► Archived
+Draft / Registered / InProgress / PendingSignature / Approved / Rejected
         └── cancel ──► Cancelled ──archive──► Archived
 ```
 
 Direction rules:
 
 - `outgoing` can enter `Sent` only from `Approved`.
-- `incoming` may move `Registered → Received` directly.
+- `incoming` may move `Registered → Received` directly, or `InProgress → Received` after referral.
 - `internal` never enters `Sent`.
-- `Archived` is terminal; `Cancelled` may only move to `Archived`.
-- `Archived` and `Cancelled` are read-only (no further lifecycle writes, links, or replies).
+- `reply` creates a new outgoing `Draft`; the original moves to `Replied` only when that reply is sent.
+- `Sent` may move directly to `Archived`.
+- `Archived` is terminal and read-only (no further lifecycle writes, links, or replies).
+- `Cancelled` permits only `archive`, moving to `Archived`.
 
 ## Sample walkthrough
 
@@ -77,7 +88,7 @@ Direction rules:
 | 5 | `corr-signature-add` | `correspondenceSignature.add` | Adds an ordered `approver` signature; this moves the letter to `PendingSignature`. | `signatureId` |
 | 6 | `corr-signature-sign` | `correspondenceSignature.sign` | Signs the row. When every signature is signed the letter becomes `Approved`. | `signatureStatus` |
 | 7 | `corr-send` | `correspondence.send` | Dispatches the approved outgoing letter (`Approved → Sent`). | — |
-| 8 | `corr-add-incoming` | `correspondence.add` | Creates a second, incoming `Draft` with an external sender snapshot. | `incomingId` |
+| 8 | `corr-add-incoming` | `correspondence.add` | Creates a second, incoming `Draft` with an external sender snapshot. For external mail, omit `senderUnitId` (use a mailroom unit only when documents are physically received there). | `incomingId` |
 | 9 | `corr-register-incoming` | `correspondence.register` | Registers the incoming letter. | `incomingNumber` |
 | 10 | `corr-receive` | `correspondence.receive` | Acknowledges the incoming letter (`Registered → Received`). | — |
 | 11 | `corr-reply` | `correspondence.reply` | Creates an outgoing reply draft linked through `replyTo`/`threadKey`. | `replyId` |
@@ -108,8 +119,8 @@ Every entry uses `"activeRoleId": ""` as a placeholder, matching the other `_tes
 - **Manager / Admin** — bypass scope and feature checks; best choice for running the whole file.
 - **OrgHead** — organization-scoped; must act inside `{orgId}`.
 - **UnitHead** — unit-scoped (unit plus descendants); the target unit must be in the role scope.
-- **Employee** — participant-scoped and feature-gated (for example `canManageCorrespondence`, `canDispatchCorrespondence`, `canArchiveCorrespondence`).
-- **Ordinary** — read/own/assigned actions only; not enough for `register`, `send`, `runAutomation`, `getStats`, or rules.
+- **Employee** — feature-gated (for example `canManageCorrespondence`, `canDispatchCorrespondence`, `canArchiveCorrespondence`) and participant-scoped.
+- **Ordinary** — read plus author/assigned actions only; not enough for `register`, `send`, `runAutomation`, `getStats`, or rules.
 
 Write actions load the target document and check the organization/unit/participant scope from the database; a payload-supplied organization or unit id never widens access.
 
@@ -117,7 +128,7 @@ Write actions load the target document and check the organization/unit/participa
 
 - **Rules** (`correspondenceRule`) are sorted by ascending `priority` and filtered by organization and `isActive`. Conditions are ANDed; actions run in order; `stopOnMatch` stops after the first fully applied rule. Rule failures are recorded in history and never break create/register.
 - **Notifications** — in-app rows are the source of truth and are always persisted. `email`/`sms` adapters default to no-op; `dispatch` records `sent`/`failed` plus `error`. `dedupeKey` makes due/overdue reminders idempotent.
-- **AI** — the default provider is rule-based and local. Setting `CORRESPONDENCE_AI_PROVIDER=remote` uses `CORRESPONDENCE_AI_URL`/`_API_KEY`/`_MODEL`. Remote AI refuses `Secret` content; rule-based classification still runs for it.
+- **AI** — the default provider is rule-based and local. Setting `CORRESPONDENCE_AI_PROVIDER=remote` uses `CORRESPONDENCE_AI_URL`/`_API_KEY`/`_MODEL`. Remote AI refuses `Secret` content; with the remote provider, `classify` returns an empty result for `Secret` (`confidence: 0`, `applied: false`) instead of falling back to rule-based classification.
 - **Scheduler** — inactive by default. `CORRESPONDENCE_SCHEDULER=true` starts an interval sweep (`CORRESPONDENCE_SCHEDULER_INTERVAL_MS`, default `300000`) that marks overdue routings, sends reminders, and evaluates `scheduled` rules. `runAutomation` runs the same sweep on demand for one organization.
 - **Event hooks** — existing procurement/finance actions call event hooks when `CORRESPONDENCE_EVENTS_ENABLED` is not `false`; only active `on_event` rules create correspondence, and failures are swallowed.
 
