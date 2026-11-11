@@ -44,6 +44,8 @@ import {
   snapshotLinkedEntity,
 } from "../../utils/correspondenceIntegration.ts";
 import {
+  correspondenceConfidentialityFilter,
+  correspondenceConfidentialityFilterApplicable,
   correspondenceConfidentialityMatch,
   type CorrespondenceConfidentialityOptions,
   correspondenceReadMatch,
@@ -909,21 +911,63 @@ export const getCorrespondenceById = async (
 ): Promise<Record<string, unknown>> =>
   await loadCorrespondenceForActor(actor, id, projection);
 
+const MAX_SEARCH_LENGTH = 200;
+
+const CORRESPONDENCE_SORT_FIELDS = new Set([
+  "createdAt",
+  "updatedAt",
+  "registeredAt",
+  "dueDate",
+  "priority",
+  "status",
+  "number",
+]);
+
+export const escapeRegex = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const buildSearchCondition = (
+  search: string | undefined,
+): Record<string, unknown> | null => {
+  if (!search) return null;
+
+  const term = search.trim().slice(0, MAX_SEARCH_LENGTH);
+  if (!term) return null;
+
+  const pattern = escapeRegex(term);
+  const anchoredPattern = `^${pattern}`;
+
+  return {
+    $or: [
+      { subject: { $regex: pattern, $options: "i" } },
+      { summary: { $regex: pattern, $options: "i" } },
+      { content: { $regex: pattern, $options: "i" } },
+      { keywords: { $regex: pattern, $options: "i" } },
+      { referenceNumber: { $regex: anchoredPattern, $options: "i" } },
+      { number: { $regex: anchoredPattern, $options: "i" } },
+    ],
+  };
+};
+
+const resolveCorrespondenceSort = (
+  filter: CorrespondenceFilter,
+): Record<string, unknown> => {
+  const sortField = filter.sortBy &&
+      CORRESPONDENCE_SORT_FIELDS.has(filter.sortBy)
+    ? filter.sortBy
+    : "createdAt";
+  const sortDirection = filter.sortOrder === "asc" ? 1 : -1;
+
+  return { [sortField]: sortDirection, _id: sortDirection };
+};
+
 const buildFilterConditions = (
   filter: CorrespondenceFilter,
 ): Record<string, unknown>[] => {
   const conditions: Record<string, unknown>[] = [];
 
-  if (filter.search) {
-    conditions.push({
-      $or: [
-        { subject: { $regex: filter.search, $options: "i" } },
-        { summary: { $regex: filter.search, $options: "i" } },
-        { content: { $regex: filter.search, $options: "i" } },
-        { referenceNumber: { $regex: filter.search, $options: "i" } },
-      ],
-    });
-  }
+  const searchCondition = buildSearchCondition(filter.search);
+  if (searchCondition !== null) conditions.push(searchCondition);
 
   if (filter.status !== undefined) {
     conditions.push({
@@ -966,39 +1010,47 @@ const buildFilterConditions = (
   return conditions;
 };
 
-const visibleCorrespondences = async (
+type VisibleCorrespondenceMatch = {
+  match: Record<string, unknown>;
+  confidentialityAtDb: boolean;
+};
+
+const buildVisibleCorrespondenceMatch = async (
   actor: CorrespondenceActor,
   filter: CorrespondenceFilter,
-): Promise<Record<string, unknown>[]> => {
+): Promise<VisibleCorrespondenceMatch> => {
   const { activeRole, user } = actor;
   const readMatch = await correspondenceReadMatch(activeRole, user);
   const conditions = buildFilterConditions(filter);
 
   if (readMatch !== null) conditions.unshift(readMatch);
 
-  const match = conditions.length === 0
-    ? {}
-    : conditions.length === 1
-    ? conditions[0]
-    : { $and: conditions };
+  const confidentialityAtDb = correspondenceConfidentialityFilterApplicable(
+    activeRole,
+    user,
+  );
+  if (confidentialityAtDb) {
+    const confidentialityMatch = await correspondenceConfidentialityFilter(
+      activeRole,
+      user,
+    );
+    if (confidentialityMatch !== null) conditions.push(confidentialityMatch);
+  }
 
-  const sortField = filter.sortBy ?? "createdAt";
-  const sortDirection = filter.sortOrder === "asc" ? 1 : -1;
-  const { correspondence } = await loadModels();
+  return { match: combineConditions(conditions), confidentialityAtDb };
+};
 
-  const rows = await correspondence.aggregation({
-    pipeline: [
-      { $match: match },
-      { $sort: { [sortField]: sortDirection } },
-    ],
-  }).toArray();
-
+const applyInMemoryConfidentiality = async (
+  actor: CorrespondenceActor,
+  rows: Record<string, unknown>[],
+): Promise<Record<string, unknown>[]> => {
   const visible: Record<string, unknown>[] = [];
+
   for (const row of rows) {
     if (
       await correspondenceConfidentialityMatch(
-        activeRole,
-        user,
+        actor.activeRole,
+        actor.user,
         row as CorrespondenceScopeDoc,
       )
     ) {
@@ -1009,19 +1061,47 @@ const visibleCorrespondences = async (
   return visible;
 };
 
+const visibleCorrespondenceRows = async (
+  actor: CorrespondenceActor,
+  filter: CorrespondenceFilter,
+  window?: { skip: number; limit: number },
+): Promise<Record<string, unknown>[]> => {
+  const { match, confidentialityAtDb } = await buildVisibleCorrespondenceMatch(
+    actor,
+    filter,
+  );
+  const { correspondence } = await loadModels();
+  const pipeline: Record<string, unknown>[] = [
+    { $match: match },
+    { $sort: resolveCorrespondenceSort(filter) },
+  ];
+
+  if (confidentialityAtDb) {
+    if (window) {
+      pipeline.push({ $skip: window.skip }, { $limit: window.limit });
+    }
+
+    return await correspondence.aggregation({ pipeline }).toArray();
+  }
+
+  const rows = await correspondence.aggregation({ pipeline }).toArray();
+  const visible = await applyInMemoryConfidentiality(actor, rows);
+
+  if (!window) return visible;
+
+  return visible.slice(window.skip, window.skip + window.limit);
+};
+
 export const listCorrespondences = async (
   actor: CorrespondenceActor,
   filter: CorrespondenceFilter = {},
 ): Promise<Record<string, unknown>[]> => {
-  const visible = await visibleCorrespondences(actor, filter);
   const limit = filter.limit ?? 50;
   const skip = filter.skip ?? limit * ((filter.page ?? 1) - 1);
-  const page = visible.slice(skip, skip + limit);
+  const page = await visibleCorrespondenceRows(actor, filter, { skip, limit });
 
   if (!filter.get || page.length === 0) return page;
 
-  const sortField = filter.sortBy ?? "createdAt";
-  const sortDirection = filter.sortOrder === "asc" ? 1 : -1;
   const ids = page
     .map((doc) => doc._id)
     .filter((id): id is ObjectId => id instanceof ObjectId);
@@ -1030,7 +1110,7 @@ export const listCorrespondences = async (
   return await correspondence.aggregation({
     pipeline: [
       { $match: { _id: { $in: ids } } },
-      { $sort: { [sortField]: sortDirection } },
+      { $sort: resolveCorrespondenceSort(filter) },
     ],
     projection: filter.get,
   }).toArray();
@@ -1039,7 +1119,30 @@ export const listCorrespondences = async (
 export const countCorrespondences = async (
   actor: CorrespondenceActor,
   filter: CorrespondenceFilter = {},
-): Promise<number> => (await visibleCorrespondences(actor, filter)).length;
+): Promise<number> => {
+  const { match, confidentialityAtDb } = await buildVisibleCorrespondenceMatch(
+    actor,
+    filter,
+  );
+  const { correspondence } = await loadModels();
+
+  if (!confidentialityAtDb) {
+    const rows = await correspondence.aggregation({
+      pipeline: [
+        { $match: match },
+        { $sort: resolveCorrespondenceSort(filter) },
+      ],
+    }).toArray();
+
+    return (await applyInMemoryConfidentiality(actor, rows)).length;
+  }
+
+  const counted = await correspondence.aggregation({
+    pipeline: [{ $match: match }, { $count: "total" }],
+  }).toArray();
+
+  return Number(counted[0]?.total ?? 0);
+};
 
 const assertEditableStatus = (status: unknown): void => {
   if (status !== "Draft" && status !== "Registered") {
@@ -6666,6 +6769,67 @@ const applyProjection = async (
   return ordered;
 };
 
+const pagedCorrespondenceResult = async (
+  actor: CorrespondenceActor,
+  conditions: Record<string, unknown>[],
+  window: { page: number; limit: number; skip: number },
+  get?: Record<string, unknown>,
+): Promise<CorrespondencePagedResult> => {
+  const { activeRole, user } = actor;
+  const confidentialityAtDb = correspondenceConfidentialityFilterApplicable(
+    activeRole,
+    user,
+  );
+
+  if (confidentialityAtDb) {
+    const confidentialityMatch = await correspondenceConfidentialityFilter(
+      activeRole,
+      user,
+    );
+    if (confidentialityMatch !== null) conditions.push(confidentialityMatch);
+  }
+
+  const match = combineConditions(conditions);
+  const sort = { createdAt: -1, _id: -1 };
+  const { correspondence } = await loadModels();
+
+  if (confidentialityAtDb) {
+    const [items, counted] = await Promise.all([
+      correspondence.aggregation({
+        pipeline: [
+          { $match: match },
+          { $sort: sort },
+          { $skip: window.skip },
+          { $limit: window.limit },
+        ],
+      }).toArray(),
+      correspondence.aggregation({
+        pipeline: [{ $match: match }, { $count: "total" }],
+      }).toArray(),
+    ]);
+
+    return {
+      items: await applyProjection("correspondence", items, get),
+      total: Number(counted[0]?.total ?? 0),
+      page: window.page,
+      limit: window.limit,
+    };
+  }
+
+  const rows = await correspondence.aggregation({
+    pipeline: [{ $match: match }, { $sort: sort }],
+  }).toArray();
+  const visible = await applyInMemoryConfidentiality(actor, rows);
+  const pageRows = visible.slice(window.skip, window.skip + window.limit);
+
+  return {
+    items: await applyProjection("correspondence", pageRows, get),
+    total: visible.length,
+    page: window.page,
+    limit: window.limit,
+  };
+};
+
 export const getCorrespondenceInbox = async (
   actor: CorrespondenceActor,
   filter: CorrespondenceInboxFilter = {},
@@ -6754,43 +6918,19 @@ export const getCorrespondenceInbox = async (
   const readMatch = await correspondenceReadMatch(activeRole, user);
   if (readMatch !== null) conditions.push(readMatch);
 
-  const { correspondence } = await loadModels();
-  const rows = await correspondence.aggregation({
-    pipeline: [
-      { $match: combineConditions(conditions) },
-      { $sort: { createdAt: -1, _id: -1 } },
-    ],
-  }).toArray();
-
-  const visible: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    if (
-      await correspondenceConfidentialityMatch(
-        activeRole,
-        user,
-        row as CorrespondenceScopeDoc,
-      )
-    ) {
-      visible.push(row);
-    }
-  }
-
-  const window = paginationWindow(filter.page, filter.limit);
-  const pageRows = visible.slice(window.skip, window.skip + window.limit);
-
-  return {
-    items: await applyProjection("correspondence", pageRows, filter.get),
-    total: visible.length,
-    page: window.page,
-    limit: window.limit,
-  };
+  return await pagedCorrespondenceResult(
+    actor,
+    conditions,
+    paginationWindow(filter.page, filter.limit),
+    filter.get,
+  );
 };
 
 export const getCorrespondenceOutbox = async (
   actor: CorrespondenceActor,
   filter: CorrespondenceOutboxFilter = {},
 ): Promise<CorrespondencePagedResult> => {
-  const { activeRole, user } = actor;
+  const { user } = actor;
   const userId = toObjectId(user._id);
   const unitObjectIds = actorUserUnitIds(actor)
     .map((id) => toObjectId(id))
@@ -6838,36 +6978,12 @@ export const getCorrespondenceOutbox = async (
     });
   }
 
-  const { correspondence } = await loadModels();
-  const rows = await correspondence.aggregation({
-    pipeline: [
-      { $match: combineConditions(conditions) },
-      { $sort: { createdAt: -1, _id: -1 } },
-    ],
-  }).toArray();
-
-  const visible: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    if (
-      await correspondenceConfidentialityMatch(
-        activeRole,
-        user,
-        row as CorrespondenceScopeDoc,
-      )
-    ) {
-      visible.push(row);
-    }
-  }
-
-  const window = paginationWindow(filter.page, filter.limit);
-  const pageRows = visible.slice(window.skip, window.skip + window.limit);
-
-  return {
-    items: await applyProjection("correspondence", pageRows, filter.get),
-    total: visible.length,
-    page: window.page,
-    limit: window.limit,
-  };
+  return await pagedCorrespondenceResult(
+    actor,
+    conditions,
+    paginationWindow(filter.page, filter.limit),
+    filter.get,
+  );
 };
 
 export const getCorrespondenceThread = async (
@@ -7084,6 +7200,18 @@ export const getCorrespondenceStats = async (
   const readMatch = await correspondenceReadMatch(activeRole, user);
   if (readMatch !== null) conditions.push(readMatch);
 
+  const confidentialityAtDb = correspondenceConfidentialityFilterApplicable(
+    activeRole,
+    user,
+  );
+  if (confidentialityAtDb) {
+    const confidentialityMatch = await correspondenceConfidentialityFilter(
+      activeRole,
+      user,
+    );
+    if (confidentialityMatch !== null) conditions.push(confidentialityMatch);
+  }
+
   const fromDate = toDate(input.fromDate);
   const toDateValue = toDate(input.toDate);
   if (fromDate || toDateValue) {
@@ -7100,18 +7228,9 @@ export const getCorrespondenceStats = async (
     pipeline: [{ $match: combineConditions(conditions) }],
   }).toArray();
 
-  const visible: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    if (
-      await correspondenceConfidentialityMatch(
-        activeRole,
-        user,
-        row as CorrespondenceScopeDoc,
-      )
-    ) {
-      visible.push(row);
-    }
-  }
+  const visible = confidentialityAtDb
+    ? rows
+    : await applyInMemoryConfidentiality(actor, rows);
 
   const byStatus: Record<string, number> = {};
   const byDirection: Record<string, number> = {};

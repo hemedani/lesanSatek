@@ -175,6 +175,168 @@ const scopedParticipantUnitIds = async (
   return userUnitIds(user);
 };
 
+/**
+ * Resolves the unit set used to build the DB-level confidentiality filter.
+ *
+ * Unlike `scopedParticipantUnitIds`, this cannot inspect a document's embedded
+ * unit chain. Callers must not use the resulting filter for unit-scoped roles
+ * that are not UnitHead when no descendant loader is available; see
+ * `correspondenceConfidentialityFilterApplicable`.
+ */
+const confidentialityParticipantUnitIds = async (
+  activeRole: ActiveRole,
+  user: ScopeUser | undefined,
+  options: ScopeLoaderOptions,
+): Promise<string[]> => {
+  if (activeRole.scopeType === "unit") {
+    const scopeId = normalizeId(activeRole.scopeId);
+    if (scopeId === null) return [];
+
+    if (activeRole.name === "UnitHead") {
+      const scope = await unitReadScope(activeRole, user, options);
+
+      if (scope === "all") return [];
+      return "unitIds" in scope ? dedupe(scope.unitIds) : [];
+    }
+
+    if (options.loadDescendantUnitIds) {
+      try {
+        const descendants = await options.loadDescendantUnitIds(scopeId);
+
+        return dedupe([
+          scopeId,
+          ...descendants
+            .map((unitId) => normalizeId(unitId))
+            .filter((id): id is string => id !== null),
+        ]);
+      } catch {
+        return [scopeId];
+      }
+    }
+
+    return [scopeId];
+  }
+
+  if (activeRole.scopeType === "organization") {
+    const organizationId = normalizeId(activeRole.scopeId);
+    if (organizationId === null) return [];
+
+    return dedupe(
+      (user?.units ?? [])
+        .filter((unit) =>
+          normalizeId(unit?.organization?._id) === organizationId
+        )
+        .map((unit) => normalizeId(unit?._id))
+        .filter((id): id is string => id !== null),
+    );
+  }
+
+  return userUnitIds(user);
+};
+
+/**
+ * Whether the DB-level confidentiality filter is semantically equivalent to
+ * `correspondenceConfidentialityMatch`.
+ *
+ * Unit-scoped roles other than UnitHead rely on the document's embedded unit
+ * chain unless a descendant loader is supplied. Since an aggregation match
+ * cannot read that chain, those callers must keep the in-memory fallback.
+ */
+export const correspondenceConfidentialityFilterApplicable = (
+  activeRole: ActiveRole,
+  user: ScopeUser | undefined,
+  options: ScopeLoaderOptions = {},
+): boolean => {
+  if (isScopeBypass(activeRole, user)) return true;
+  if (activeRole.scopeType !== "unit") return true;
+  if (activeRole.name === "UnitHead") return true;
+
+  return Boolean(options.loadDescendantUnitIds);
+};
+
+/**
+ * Builds a Mongo match that mirrors `correspondenceConfidentialityMatch`.
+ *
+ * Returns `null` for bypass roles and organization-scoped OrgHead (their read
+ * match already restricts the organization). For everyone else it allows
+ * Public/Internal/missing confidentiality plus Secret/Confidential rows for
+ * the named/participant actor.
+ */
+export const correspondenceConfidentialityFilter = async (
+  activeRole: ActiveRole,
+  user: ScopeUser | undefined,
+  options: ScopeLoaderOptions = {},
+): Promise<Record<string, unknown> | null> => {
+  if (isScopeBypass(activeRole, user)) return null;
+
+  if (
+    activeRole.name === "OrgHead" &&
+    activeRole.scopeType === "organization"
+  ) {
+    return null;
+  }
+
+  const userId = normalizeId(user?._id);
+  const userObjectId = toObjectId(user?._id);
+
+  const secretClauses: Record<string, unknown>[] = [];
+  if (userId !== null) {
+    secretClauses.push({ "sender.userId": userId });
+    secretClauses.push({ "recipients.userId": userId });
+  }
+
+  const confidentialClauses: Record<string, unknown>[] = [];
+  if (userObjectId) {
+    confidentialClauses.push({ "createdBy._id": userObjectId });
+    confidentialClauses.push({ "assignedTo._id": userObjectId });
+    confidentialClauses.push({ "ownerUnit.head._id": userObjectId });
+  }
+  if (userId !== null) {
+    confidentialClauses.push({ "sender.userId": userId });
+    confidentialClauses.push({ "recipients.userId": userId });
+  }
+
+  const unitIds = await confidentialityParticipantUnitIds(
+    activeRole,
+    user,
+    options,
+  );
+  if (unitIds.length > 0) {
+    const unitObjectIds = validObjectIds(unitIds);
+    if (unitObjectIds.length > 0) {
+      confidentialClauses.push({ "senderUnit._id": { $in: unitObjectIds } });
+      confidentialClauses.push({ "ownerUnit._id": { $in: unitObjectIds } });
+    }
+    confidentialClauses.push({ "sender.unitId": { $in: unitIds } });
+    confidentialClauses.push({ "recipients.unitId": { $in: unitIds } });
+  }
+
+  const clauses: Record<string, unknown>[] = [
+    { confidentiality: { $in: ["Public", "Internal"] } },
+    { confidentiality: { $exists: false } },
+  ];
+
+  if (secretClauses.length > 0) {
+    clauses.push({
+      $and: [
+        { confidentiality: "Secret" },
+        { $or: secretClauses },
+      ],
+    });
+  }
+
+  if (confidentialClauses.length > 0) {
+    clauses.push({
+      $and: [
+        { confidentiality: "Confidential" },
+        { $or: confidentialClauses },
+      ],
+    });
+  }
+
+  return { $or: clauses };
+};
+
 const matchesOrganization = (
   activeRole: ActiveRole,
   doc: CorrespondenceScopeDoc,
