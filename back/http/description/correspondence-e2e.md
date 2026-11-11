@@ -51,15 +51,14 @@ Draft ──register──► Registered ──refer──► InProgress ──s
                         │                                    outgoing: send ──┘
                         │                                                    ▼
                         │                                                  Sent ──archive──► Archived
-                        │                                                    │
-                        │                                   reply draft sent   │
-                        │                                                    ▼
-                        │                                                 Replied
                         │
                         │  incoming: receive
-                        └──────────────────► Received ──refer──► InProgress
+                        └──────────────────► Received
                                                   │
-                                                  └──reply draft sent──► Replied
+                                                  │ reply → new outgoing Draft
+                                                  │   send it
+                                                  ▼
+                                              Replied
 
 InProgress / Approved / Sent / Received / Replied ──complete──► Completed ──archive──► Archived
 Registered / Sent / Received / Replied / Rejected ──archive──► Archived
@@ -69,10 +68,13 @@ Draft / Registered / InProgress / PendingSignature / Approved / Rejected
 
 Direction rules:
 
-- `outgoing` can enter `Sent` only from `Approved`.
+- `outgoing` can enter `Sent` only from `Approved`; `send` rejects every non-`outgoing` document, so `internal` documents (including internal replies) are never sendable.
 - `incoming` may move `Registered → Received` directly, or `InProgress → Received` after referral.
+- `refer` only moves `Registered → InProgress`; referring a `Received` document leaves its status unchanged.
 - `internal` never enters `Sent`.
-- `reply` creates a new outgoing `Draft`; the original moves to `Replied` only when that reply is sent.
+- `replyDirectionFor` maps the original direction as `incoming → outgoing`, `outgoing → internal`, `internal → internal`; a reply is always a new `Draft`.
+- A reply to an `incoming` original creates an outgoing `Draft`; sending that reply is the only path that moves the original to `Replied` (valid while the original is `InProgress` or `Received`). Merely creating the draft leaves the original unchanged.
+- A reply to an `outgoing` or `internal` original creates an `internal` draft that cannot be sent; the original stays unchanged.
 - `Sent` may move directly to `Archived`.
 - `Archived` is terminal and read-only (no further lifecycle writes, links, or replies).
 - `Cancelled` permits only `archive`, moving to `Archived`.
