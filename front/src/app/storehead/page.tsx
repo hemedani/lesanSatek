@@ -7,8 +7,8 @@ import { PageHeader } from "@/components/ui/page-header"
 import { HelpLauncher } from "@/components/help/help-launcher"
 import { NavCard } from "@/components/dashboard/nav-card"
 import { count as countStuff } from "@/app/actions/stuff/count"
-import { gets as getTenders } from "@/app/actions/tender/gets"
-import { gets as getOffers } from "@/app/actions/tenderOffer/gets"
+import { count as countTenders } from "@/app/actions/tender/count"
+import { count as countOffers } from "@/app/actions/tenderOffer/count"
 import { gets as getPRs } from "@/app/actions/purchasingRequest/gets"
 import { count as countPRs } from "@/app/actions/purchasingRequest/count"
 import { getMe } from "@/app/actions/auth/getMe"
@@ -28,11 +28,14 @@ export default async function StoreHeadDashboard({ searchParams }: StoreHeadPage
       ? sp.prStatus
       : "pending"
 
-  const [me, stuffRes, tendersRes, offersRes, prsRes, pendingDeliveryRes, recentPRsRes] = await Promise.all([
+  // Every KPI is a `count`, not `gets(limit: 1).length`: the latter can never
+  // exceed ۱, which is exactly the bug the vendor dashboard shipped with.
+  const [me, stuffRes, tendersRes, offersRes, awardedOffersRes, prsRes, pendingDeliveryRes, recentPRsRes] = await Promise.all([
     getMe({ _id: 1, managedStore: { _id: 1, name: 1 } }).catch(() => ({ success: false, body: null })),
     countStuff({ activeRoleId: "" }).catch(() => ({ success: false, body: { qty: 0 } })),
-    getTenders({ activeRoleId: "", page: 1, limit: 1, status: "open" }, { _id: 1 }).catch(() => ({ success: false, body: [] })),
-    getOffers({ activeRoleId: "", page: 1, limit: 1 }, { _id: 1, status: 1 }).catch(() => ({ success: false, body: [] })),
+    countTenders({ activeRoleId: "", status: "open" }).catch(() => ({ success: false, body: { qty: 0 } })),
+    countOffers({ activeRoleId: "" }).catch(() => ({ success: false, body: { qty: 0 } })),
+    countOffers({ activeRoleId: "", status: "awarded" }).catch(() => ({ success: false, body: { qty: 0 } })),
     countPRs({ activeRoleId: "" }).catch(() => ({ success: false, body: { qty: 0 } })),
     countPRs({ activeRoleId: "", goodsReceiptStatus: "none" } as unknown as Parameters<typeof countPRs>[0]).catch(() => ({ success: false, body: { qty: 0 } })),
     getPRs(
@@ -62,9 +65,10 @@ export default async function StoreHeadDashboard({ searchParams }: StoreHeadPage
 
   const store = me.success && me.body?.managedStore ? me.body.managedStore : null
   const stuffCount = stuffRes.success && stuffRes.body ? stuffRes.body.qty ?? 0 : 0
-  const openTenders = tendersRes.success && tendersRes.body ? tendersRes.body.length : 0
-  const myOffers = offersRes.success && offersRes.body ? offersRes.body : []
-  const awardedOffers = myOffers.filter((o: { status?: string }) => o.status === "awarded")
+  const openTenders = tendersRes.success && tendersRes.body ? tendersRes.body.qty ?? 0 : 0
+  const myOffersCount = offersRes.success && offersRes.body ? offersRes.body.qty ?? 0 : 0
+  const awardedOffersCount =
+    awardedOffersRes.success && awardedOffersRes.body ? awardedOffersRes.body.qty ?? 0 : 0
   const prCount = prsRes.success && prsRes.body ? prsRes.body.qty ?? 0 : 0
 
   const pendingDeliveryCount = pendingDeliveryRes.success && pendingDeliveryRes.body ? pendingDeliveryRes.body.qty ?? 0 : 0
@@ -138,7 +142,7 @@ export default async function StoreHeadDashboard({ searchParams }: StoreHeadPage
             href="/storehead/my-offers"
             title="پیشنهادهای من"
             description="همه پیشنهادهای ثبت‌شده من"
-            value={myOffers.length}
+            value={myOffersCount}
             icon={FileText}
             iconColor="text-emerald-400"
             iconBg="bg-emerald-400/10"
@@ -172,7 +176,7 @@ export default async function StoreHeadDashboard({ searchParams }: StoreHeadPage
                   <div className="min-w-0 flex-1 space-y-2.5">
                     <p className="truncate text-body-sm font-medium text-fog/80 leading-6">پیشنهادهای برنده</p>
                     <p className="text-2xl font-semibold tabular-nums text-glacier leading-9">
-                      {awardedOffers.length.toLocaleString("fa-IR")}
+                      {awardedOffersCount.toLocaleString("fa-IR")}
                     </p>
                     <p className="text-caption text-fog/55 leading-5">پیشنهادهای انتخاب‌شده</p>
                   </div>
