@@ -8,6 +8,7 @@ import { RoleSelector } from "@/components/layout/role-selector"
 import { UserMenu } from "@/components/layout/user-menu"
 import { CommandSearch } from "@/components/layout/command-search"
 import { BrandMark } from "@/components/layout/nav/brand-mark"
+import { NotificationBell } from "@/components/correspondence/notification-bell"
 
 interface PanelHeaderProps {
   panel: PanelId
@@ -41,6 +42,7 @@ function PanelHeader({ panel, mobileTrigger, showBrand = false, actions, classNa
       {actions && <div className="hidden shrink-0 items-center gap-2 sm:flex">{actions}</div>}
 
       <div className="flex shrink-0 items-center gap-2 sm:gap-2.5 lg:gap-3">
+        <NotificationBell panel={panel} />
         <CommandSearch panel={panel} />
         <PanelContext />
         <RoleSelector />

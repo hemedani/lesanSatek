@@ -16,6 +16,8 @@ import {
   Users,
   GitBranch,
   Network,
+  Mail,
+  PenLine,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -144,9 +146,18 @@ interface OrgHeadStats {
 interface Props {
   organization: OrgBanner | null;
   stats: OrgHeadStats | null;
+  unreadCorrespondence?: number;
+  overdueCorrespondence?: number;
+  pendingSignatureCorrespondence?: number;
 }
 
-export function OrgHeadDashboardClient({ organization, stats }: Props) {
+export function OrgHeadDashboardClient({
+  organization,
+  stats,
+  unreadCorrespondence = 0,
+  overdueCorrespondence = 0,
+  pendingSignatureCorrespondence = 0,
+}: Props) {
   const router = useRouter();
   const prCounts = stats?.purchasingRequestCounts;
   const pendingFinalization = stats?.prStatusDistribution?.pendingFinalization ?? 0;
@@ -419,6 +430,33 @@ export function OrgHeadDashboardClient({ organization, stats }: Props) {
               icon={Network}
               iconColor="text-cyan-400"
               iconBg="bg-cyan-400/10"
+            />
+            <NavCard
+              href="/orghead/correspondence?filter=unread"
+              title="مکاتبات خوانده‌نشده"
+              description="مکاتبات در انتظار مطالعه"
+              value={unreadCorrespondence}
+              icon={Mail}
+              iconColor="text-sky-400"
+              iconBg="bg-sky-400/10"
+            />
+            <NavCard
+              href="/orghead/correspondence?filter=overdue"
+              title="مکاتبات معوق"
+              description="فراتر از سررسید رسیدگی"
+              value={overdueCorrespondence}
+              icon={AlertTriangle}
+              iconColor="text-ember"
+              iconBg="bg-ember/10"
+            />
+            <NavCard
+              href="/orghead/correspondence?filter=pendingSignature"
+              title="در انتظار امضا"
+              description="مکاتبات نیازمند تأیید یا رد"
+              value={pendingSignatureCorrespondence}
+              icon={PenLine}
+              iconColor="text-violet-400"
+              iconBg="bg-violet-400/10"
             />
           </div>
         </CardContent>

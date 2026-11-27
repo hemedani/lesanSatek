@@ -1,5 +1,6 @@
 import { getMe } from "@/app/actions/auth/getMe"
 import { dashboardStatistic } from "@/app/actions/user/dashboardStatistic"
+import { getInbox } from "@/app/actions/correspondence/getInbox"
 import { OrgHeadDashboardClient } from "./dashboard-client"
 
 export default async function OrgHeadDashboard() {
@@ -53,10 +54,30 @@ export default async function OrgHeadDashboard() {
   const stats = statsRes.success ? statsRes.body : null
   const organization = me?.organizations?.[0] ?? null
 
+  let unreadCorrespondence = 0
+  let overdueCorrespondence = 0
+  let pendingSignatureCorrespondence = 0
+  try {
+    const [unread, overdue, pendingSignature] = await Promise.all([
+      getInbox({ filter: "unread", page: 1, limit: 1 }),
+      getInbox({ filter: "overdue", page: 1, limit: 1 }),
+      getInbox({ filter: "pendingSignature", page: 1, limit: 1 }),
+    ])
+    if (unread.success && unread.body?.total) unreadCorrespondence = Number(unread.body.total) || 0
+    if (overdue.success && overdue.body?.total) overdueCorrespondence = Number(overdue.body.total) || 0
+    if (pendingSignature.success && pendingSignature.body?.total)
+      pendingSignatureCorrespondence = Number(pendingSignature.body.total) || 0
+  } catch {
+    // dashboard correspondence cards fall back to zero
+  }
+
   return (
     <OrgHeadDashboardClient
       organization={organization}
       stats={stats}
+      unreadCorrespondence={unreadCorrespondence}
+      overdueCorrespondence={overdueCorrespondence}
+      pendingSignatureCorrespondence={pendingSignatureCorrespondence}
     />
   )
 }

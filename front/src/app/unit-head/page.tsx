@@ -16,6 +16,8 @@ import {
   Warehouse,
   ScrollText,
   Activity,
+  Mail,
+  PenLine,
 } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -26,6 +28,7 @@ import { NavCard } from "@/components/dashboard/nav-card"
 import { StatCard } from "@/components/dashboard/stat-card"
 import { dashboardStatistic } from "@/app/actions/user/dashboardStatistic"
 import { getPendingByUnit } from "@/app/actions/purchasingRequest/getPendingByUnit"
+import { getInbox } from "@/app/actions/correspondence/getInbox"
 import { PendingApprovalsPreviewClient } from "./pending-approvals-preview"
 
 export default async function UnitHeadDashboard() {
@@ -62,6 +65,17 @@ export default async function UnitHeadDashboard() {
       },
     ),
   ])
+
+  const [unreadRes, overdueRes, pendingSignatureRes] = await Promise.all([
+    getInbox({ filter: "unread", page: 1, limit: 1 }),
+    getInbox({ filter: "overdue", page: 1, limit: 1 }),
+    getInbox({ filter: "pendingSignature", page: 1, limit: 1 }),
+  ])
+  const unreadCorrespondence = unreadRes.success ? Number(unreadRes.body?.total) || 0 : 0
+  const overdueCorrespondence = overdueRes.success ? Number(overdueRes.body?.total) || 0 : 0
+  const pendingSignatureCorrespondence = pendingSignatureRes.success
+    ? Number(pendingSignatureRes.body?.total) || 0
+    : 0
 
   const data = statsRes.success ? statsRes.body : null
   const unit = data?.unit
@@ -147,6 +161,50 @@ export default async function UnitHeadDashboard() {
               iconBg="bg-amber-400/10"
             />
           )}
+        </div>
+      </section>
+
+      <section className="space-y-4" aria-label="مکاتبات">
+        <div className="flex items-center gap-2">
+          <Mail className="size-5 text-frost-link" />
+          <h2 className="text-sm font-medium text-fog tracking-wide">مکاتبات</h2>
+        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 lg:gap-5">
+          <NavCard
+            href="/unit-head/correspondence?filter=unread"
+            title="مکاتبات خوانده‌نشده"
+            description="مکاتبات در انتظار مطالعه"
+            value={unreadCorrespondence}
+            icon={Mail}
+            iconColor="text-sky-400"
+            iconBg="bg-sky-400/10"
+          />
+          <NavCard
+            href="/unit-head/correspondence?filter=overdue"
+            title="مکاتبات معوق"
+            description="فراتر از سررسید رسیدگی"
+            value={overdueCorrespondence}
+            icon={AlertCircle}
+            iconColor="text-ember"
+            iconBg="bg-ember/10"
+          />
+          <NavCard
+            href="/unit-head/correspondence?filter=pendingSignature"
+            title="در انتظار امضا"
+            description="مکاتبات نیازمند تأیید یا رد"
+            value={pendingSignatureCorrespondence}
+            icon={PenLine}
+            iconColor="text-violet-400"
+            iconBg="bg-violet-400/10"
+          />
+          <NavCard
+            href="/unit-head/correspondence/reports"
+            title="گزارش مکاتبات"
+            description="تحلیل وضعیت و زمان رسیدگی"
+            icon={FileSpreadsheet}
+            iconColor="text-electric-iris"
+            iconBg="bg-electric-iris/10"
+          />
         </div>
       </section>
 
