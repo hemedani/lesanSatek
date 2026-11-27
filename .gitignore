@@ -29,6 +29,9 @@ back/declarations/
 # Scripts (never committed)
 ignore-scripts/
 
+# Local AI agent state
+.workbuddy-ai/
+
 # Docker
 .docker/
 .env.backend
