@@ -1,7 +1,13 @@
+import type { Metadata } from "next"
 import { Sparkles } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
 import { ComingSoonLayout } from "@/components/marketing/coming-soon-layout"
+
+export const metadata: Metadata = {
+  title: "درباره ما | ساتک",
+  description: "داستان ساتک، تیمی که آن را می‌سازد و رویکردی که به شفافیت فرآیندهای سازمانی دارد.",
+}
 
 export default function AboutPage() {
   return (

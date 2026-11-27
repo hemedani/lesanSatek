@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import { Sparkles, HelpCircle } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
@@ -11,6 +12,11 @@ const placeholderQuestions = [
   "چه سطح‌های دسترسی و نقش‌هایی در ساتک تعریف شده است؟",
   "آیا ساتک از خرید ارزی و تأمین‌کنندگان خارجی پشتیبانی می‌کند؟",
 ]
+
+export const metadata: Metadata = {
+  title: "پرسش‌های متداول | ساتک",
+  description: "پاسخ پرسش‌های پرتکرار درباره راه‌اندازی، نقش‌ها، فرآیندهای خرید و پشتیبانی ساتک.",
+}
 
 export default function FAQPage() {
   return (

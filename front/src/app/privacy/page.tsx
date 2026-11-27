@@ -1,7 +1,13 @@
+import type { Metadata } from "next"
 import { Sparkles } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
 import { ComingSoonLayout } from "@/components/marketing/coming-soon-layout"
+
+export const metadata: Metadata = {
+  title: "حریم خصوصی | ساتک",
+  description: "این‌که ساتک چه داده‌ای جمع می‌کند، چگونه از آن نگهداری می‌کند و کاربر چه اختیاراتی دارد.",
+}
 
 export default function PrivacyPage() {
   return (

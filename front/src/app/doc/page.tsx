@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import Link from "next/link"
 import {
   ArrowLeft,
@@ -248,6 +249,11 @@ function DocSectionBlock({ section }: { section: DocSection }) {
       </div>
     </section>
   )
+}
+
+export const metadata: Metadata = {
+  title: "مستندات | ساتک",
+  description: "راهنمای شروع به کار، گردش کار خرید، انبار، حسابداری و نقش‌های کاربری در ساتک.",
 }
 
 export default function DocPage() {

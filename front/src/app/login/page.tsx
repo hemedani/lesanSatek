@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import { LockKeyhole } from "lucide-react"
 import Link from "next/link"
 
@@ -5,6 +6,11 @@ import { LoginForm } from "@/components/auth/login-form"
 import { AuthPage } from "@/components/auth/auth-page"
 import { SessionBootstrap } from "@/components/auth/session-bootstrap"
 import { getToken } from "@/lib/auth"
+
+export const metadata: Metadata = {
+  title: "ورود به سامانه | ساتک",
+  description: "ورود کاربران سازمان به سامانه ساتک با ایمیل یا شماره موبایل.",
+}
 
 export default async function LoginPage() {
   const token = await getToken()

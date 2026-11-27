@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import { Sparkles } from "lucide-react"
 import Link from "next/link"
 
@@ -5,6 +6,11 @@ import { RegisterForm } from "@/components/auth/register-form"
 import { AuthPage } from "@/components/auth/auth-page"
 import { SessionBootstrap } from "@/components/auth/session-bootstrap"
 import { getToken } from "@/lib/auth"
+
+export const metadata: Metadata = {
+  title: "ثبت‌نام سازمان | ساتک",
+  description: "ساخت حساب سازمان در ساتک و شروع پیکربندی فرآیندهای خرید.",
+}
 
 export default async function RegisterPage() {
   const token = await getToken()

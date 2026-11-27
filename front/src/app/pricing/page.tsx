@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import { Sparkles, CheckCheck } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
@@ -24,6 +25,11 @@ const plans = [
     features: ["همه امکانات حرفه‌ای", "نصب on-premise", "SLA تضمینی", "پشتیبانی اختصاصی", "شخصی‌سازی کامل", "داده‌های نامحدود"],
   },
 ]
+
+export const metadata: Metadata = {
+  title: "تعرفه‌ها | ساتک",
+  description: "پلن‌های اشتراک ساتک برای سازمان‌های کوچک و بزرگ، با مقایسه امکانات و شرایط هر پلن.",
+}
 
 export default function PricingPage() {
   return (

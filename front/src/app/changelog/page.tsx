@@ -1,7 +1,13 @@
+import type { Metadata } from "next"
 import { Sparkles, GitCompare } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
 import { ComingSoonLayout } from "@/components/marketing/coming-soon-layout"
+
+export const metadata: Metadata = {
+  title: "تغییرات نسخه‌ها | ساتک",
+  description: "فهرست تغییرات و قابلیت‌های تازه‌ای که در هر نسخه به ساتک اضافه شده است.",
+}
 
 export default function ChangelogPage() {
   return (

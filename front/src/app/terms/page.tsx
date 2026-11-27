@@ -1,7 +1,13 @@
+import type { Metadata } from "next"
 import { Sparkles } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
 import { ComingSoonLayout } from "@/components/marketing/coming-soon-layout"
+
+export const metadata: Metadata = {
+  title: "قوانین و مقررات | ساتک",
+  description: "شرایط استفاده از سامانه ساتک، تعهدات طرفین و قواعد نگهداری داده‌ها.",
+}
 
 export default function TermsPage() {
   return (

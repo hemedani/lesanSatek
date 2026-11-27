@@ -1,7 +1,13 @@
+import type { Metadata } from "next"
 import { Sparkles, Mail } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
 import { ComingSoonLayout } from "@/components/marketing/coming-soon-layout"
+
+export const metadata: Metadata = {
+  title: "تماس با ما | ساتک",
+  description: "راه‌های ارتباط با تیم ساتک برای مشاوره، پشتیبانی و همکاری.",
+}
 
 export default function ContactPage() {
   return (

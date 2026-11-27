@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import {
   ArrowLeft,
   Building2,
@@ -22,6 +23,11 @@ import { FeatureCard } from "@/components/marketing/landing/feature-card"
 import { TestimonialCard } from "@/components/marketing/landing/testimonial-card"
 import { StepCard } from "@/components/marketing/landing/step-card"
 import { WorkflowShowcase } from "@/components/marketing/landing/workflow-showcase"
+
+export const metadata: Metadata = {
+  title: "ساتک | سامانه مدیریت فرآیندهای خرید سازمانی",
+  description: "ساتک فرآیندهای خرید سازمانی را از درخواست تا تأیید، انبار و حسابداری در یک سامانه یکپارچه مدیریت می‌کند.",
+}
 
 export default function Home() {
   return (

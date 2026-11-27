@@ -1,3 +1,4 @@
+import type { Metadata } from "next"
 import { Sparkles, BookOpen } from "lucide-react"
 import { SiteHeader } from "@/components/marketing/site-header"
 import { SiteFooter } from "@/components/marketing/site-footer"
@@ -11,6 +12,11 @@ const placeholderArticles = [
   { title: "نقش تأییدیه‌های خودکار در کاهش هزینه‌ها", category: "تکنیکال", readTime: "۶ دقیقه" },
   { title: "از درخواست تا پرداخت: مسیر دیجیتال خرید", category: "آموزشی", readTime: "۸ دقیقه" },
 ]
+
+export const metadata: Metadata = {
+  title: "بلاگ | ساتک",
+  description: "یادداشت‌ها و مقاله‌های تیم ساتک درباره فرآیندهای خرید، انبار و حسابداری سازمانی.",
+}
 
 export default function BlogPage() {
   return (
