@@ -1,5 +1,5 @@
 import Link from "next/link"
-import { Calculator, Plus, Landmark, TrendingDown, Wallet } from "lucide-react"
+import { Calculator, Plus, Landmark, ShieldCheck, TrendingDown, Wallet } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Card as GlassCard } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -58,10 +58,12 @@ export default async function UnitHeadFinanceBudgetLinesPage({
   const nextPageUrl = items.length >= limit ? `/unit-head/finance/budget-lines?page=${page + 1}` : ""
 
   let totalAllocated = 0
+  let totalEncumbered = 0
   let totalSpent = 0
   let totalRemaining = 0
   for (const it of items) {
     if (it.totalAllocated != null) totalAllocated += it.totalAllocated
+    if (it.totalEncumbered != null) totalEncumbered += it.totalEncumbered
     if (it.totalSpent != null) totalSpent += it.totalSpent
     if (it.remainingBudget != null) totalRemaining += it.remainingBudget
   }
@@ -79,7 +81,7 @@ export default async function UnitHeadFinanceBudgetLinesPage({
       </div>
 
       {/* 1. KPI cards */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4 lg:gap-5">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5 lg:gap-5">
         <StatCard
           label="تعداد ردیف‌ها"
           value={items.length}
@@ -93,6 +95,13 @@ export default async function UnitHeadFinanceBudgetLinesPage({
           icon={Landmark}
           iconColor="text-frost-link"
           iconBg="bg-frost-link/10"
+        />
+        <StatCard
+          label="مجموع تعهد"
+          value={`${totalEncumbered.toLocaleString("fa-IR")} ریال`}
+          icon={ShieldCheck}
+          iconColor="text-amber-400"
+          iconBg="bg-amber-400/10"
         />
         <StatCard
           label="مجموع مصرف"
@@ -143,11 +152,20 @@ export default async function UnitHeadFinanceBudgetLinesPage({
                     </div>
                   </CardHeader>
                   <CardContent>
-                    <div className="grid grid-cols-3 gap-4 text-sm">
+                    <div className="grid grid-cols-2 gap-4 text-sm sm:grid-cols-4">
                       <div>
                         <p className="text-xs text-fog">تخصیص</p>
                         <p className="text-moonlight font-medium mt-0.5" dir="ltr">
                           {item.totalAllocated?.toLocaleString("fa-IR") || "—"}
+                        </p>
+                      </div>
+                      <div>
+                        {/* `remainingBudget` is allocated − encumbered − spent,
+                            so without this figure a card whose remainder is
+                            smaller than allocated − spent looks like a bug. */}
+                        <p className="text-xs text-fog">تعهد شده</p>
+                        <p className="text-moonlight font-medium mt-0.5" dir="ltr">
+                          {item.totalEncumbered?.toLocaleString("fa-IR") || "—"}
                         </p>
                       </div>
                       <div>
