@@ -185,8 +185,17 @@ export const stuff_relations = {
 export const stuffs = () =>
   coreApp.odm.newModel("stuff", stuff_pure, stuff_relations, {
     createIndex: {
+      // `stuff` has no `name` field of its own — a Stuff is identified by the
+      // `ware` it embeds — so the old `{ name: "text" }` index covered nothing
+      // and every `$text` search in `stuff.gets` came back empty. Index the
+      // denormalised ware fields plus the two scannable codes.
       indexSpec: {
-        name: "text",
+        "ware.name": "text",
+        "ware.enName": "text",
+        "ware.brand": "text",
+        "ware.irc": "text",
+        barcode: "text",
+        qrc: "text",
       },
     },
   });

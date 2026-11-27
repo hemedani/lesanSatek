@@ -110,7 +110,12 @@ export const getsFn: ActFn = async (body) => {
   }
 
   if (search) {
-    pipeline.push({ $match: { $text: { $search: search } } });
+    // MongoDB only accepts `$text` in the first stage of an aggregation, so it
+    // must be unshifted ahead of the scope/range matches built above. Pushing
+    // it later made every search fail with
+    // "$match with $text is only allowed as the first pipeline stage" and the
+    // UI fell back to «کالایی یافت نشد».
+    pipeline.unshift({ $match: { $text: { $search: search } } });
   }
 
   if (search && (!sortBy || sortBy === "relevance")) {
