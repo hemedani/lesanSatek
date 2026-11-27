@@ -17,6 +17,7 @@ interface FormInputProps<
   type?: React.HTMLInputTypeAttribute
   disabled?: boolean
   required?: boolean
+  dir?: "rtl" | "ltr"
 }
 
 function FormInput<
@@ -30,6 +31,7 @@ function FormInput<
   type = "text",
   disabled,
   required,
+  dir,
 }: FormInputProps<TFieldValues, TName>) {
   return (
     <FormField
@@ -46,6 +48,7 @@ function FormInput<
               type={type}
               placeholder={placeholder}
               disabled={disabled}
+              dir={dir}
               {...field}
               value={typeof field.value === "string" ? field.value : ""}
             />

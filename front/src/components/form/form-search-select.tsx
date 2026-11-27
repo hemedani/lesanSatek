@@ -112,6 +112,10 @@ const SearchSelect = React.forwardRef(function SearchSelect({
       <Popover.Trigger
         ref={ref}
         disabled={disabled}
+        // The trigger shows only the placeholder/selection, so without an
+        // explicit name assistive tech announces "انتخاب کنید..." for every
+        // select. Standalone usages (dialogs) have no <FormLabel> to bind to.
+        aria-label={label || placeholder}
         className={cn(
           "flex h-10 w-full min-w-0 items-center justify-between gap-1.5 rounded-sm border bg-transparent px-3 py-2 text-sm whitespace-nowrap transition-all duration-200 ease-in-out outline-none select-none cursor-pointer",
           "border-steel-border/60 hover:border-frost-link/20 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",

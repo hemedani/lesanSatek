@@ -51,6 +51,7 @@ function FormSelect<
               value={field.value}
               onValueChange={field.onChange}
               disabled={disabled}
+              items={options.map((option) => ({ value: option.value, label: option.label }))}
             >
               <SelectTrigger className="w-full" dir="rtl">
                 <SelectValue placeholder={placeholder} />

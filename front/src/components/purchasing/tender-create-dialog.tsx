@@ -75,8 +75,9 @@ export function TenderCreateDialog({ open, onOpenChange, purchasingRequestId }: 
         </DialogHeader>
         <div className="space-y-4 py-2">
           <div>
-            <label className="block text-sm font-medium text-moonlight mb-1.5">عنوان مناقصه</label>
+            <label htmlFor="tender-title" className="block text-sm font-medium text-moonlight mb-1.5">عنوان مناقصه</label>
             <input
+              id="tender-title"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               className="w-full h-9 rounded-sm border border-steel-border/60 bg-transparent px-3 text-sm text-moonlight outline-none transition-all duration-200 hover:border-frost-link/20 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
@@ -84,8 +85,9 @@ export function TenderCreateDialog({ open, onOpenChange, purchasingRequestId }: 
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-moonlight mb-1.5">توضیحات</label>
+            <label htmlFor="tender-description" className="block text-sm font-medium text-moonlight mb-1.5">توضیحات</label>
             <textarea
+              id="tender-description"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               className="w-full rounded-sm border border-steel-border/60 bg-transparent px-3 py-2 text-sm text-moonlight outline-none transition-all duration-200 hover:border-frost-link/20 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 resize-none"
@@ -94,13 +96,21 @@ export function TenderCreateDialog({ open, onOpenChange, purchasingRequestId }: 
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-moonlight mb-1.5">مهلت ارسال پیشنهاد</label>
+            {/* Two controls share one caption, so neither can be bound to a
+                <label>; each carries its own accessible name instead. */}
+            <span className="block text-sm font-medium text-moonlight mb-1.5">مهلت ارسال پیشنهاد</span>
             <div className="flex gap-2">
               <div className="flex-1">
-                <JalaliDatePicker date={deadlineDate} onSelect={setDeadlineDate} placeholder="تاریخ مهلت" />
+                <JalaliDatePicker
+                  date={deadlineDate}
+                  onSelect={setDeadlineDate}
+                  placeholder="تاریخ مهلت"
+                  ariaLabel="تاریخ مهلت ارسال پیشنهاد"
+                />
               </div>
               <input
                 type="time"
+                aria-label="ساعت مهلت ارسال پیشنهاد"
                 value={deadlineTime}
                 onChange={(e) => setDeadlineTime(e.target.value)}
                 className="w-[100px] h-9 rounded-sm border border-steel-border/60 bg-transparent px-3 text-sm text-moonlight outline-none transition-all duration-200 hover:border-frost-link/20 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"

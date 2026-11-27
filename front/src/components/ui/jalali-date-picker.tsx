@@ -19,6 +19,8 @@ interface JalaliDatePickerProps {
   date?: Date
   onSelect?: (date: Date | undefined) => void
   placeholder?: string
+  /** Accessible name; the trigger otherwise reads as its placeholder. */
+  ariaLabel?: string
   disabled?: boolean
   required?: boolean
 }
@@ -27,6 +29,7 @@ function JalaliDatePicker({
   date,
   onSelect,
   placeholder = "انتخاب تاریخ",
+  ariaLabel,
   disabled,
   required,
 }: JalaliDatePickerProps) {
@@ -36,6 +39,7 @@ function JalaliDatePicker({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         disabled={disabled}
+        aria-label={ariaLabel}
         render={
           <Button
             variant="outline"

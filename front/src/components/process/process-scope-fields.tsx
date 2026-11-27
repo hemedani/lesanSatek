@@ -320,7 +320,10 @@ export function ProcessScopeFieldsStandalone({
     onSelectData?: (option: SearchSelectOption) => void
   ) => (
     <div className="space-y-2">
-      <label className="text-xs text-fog/70 block font-medium">{label}</label>
+      {/* The control below is a button, not a labelable input: its accessible
+          name comes from `SearchSelect`'s `aria-label`. A <label> here would
+          label nothing. */}
+      <span className="text-xs text-fog/70 block font-medium">{label}</span>
       <SearchSelect
         value={values[key] || ""}
         onChange={(v) => handleChange(key, v)}

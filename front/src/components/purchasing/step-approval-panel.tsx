@@ -143,8 +143,11 @@ function StepApprovalPanel({
         {isAssignedToStep && !hasDecided && (
           <>
             <div className="space-y-2">
-              <label className="text-xs text-fog">توضیحات (اختیاری)</label>
+              <label htmlFor="step-approval-comment" className="text-xs text-fog">
+                توضیحات (اختیاری)
+              </label>
               <Textarea
+                id="step-approval-comment"
                 placeholder="توضیحات خود را وارد کنید..."
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}

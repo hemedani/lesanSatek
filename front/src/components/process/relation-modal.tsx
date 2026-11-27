@@ -70,7 +70,9 @@ export function RelationModal({ open, onOpenChange, orgId, scope, onSave }: Rela
         <div className="space-y-6">
           <section className="space-y-2">
             <div className="space-y-2">
-              <label className="block text-xs font-medium text-fog/70">سازمان</label>
+              {/* `SearchSelect` is a button, so it takes its accessible name
+                  from `aria-label`; this element is only the visible caption. */}
+              <span className="block text-xs font-medium text-fog/70">سازمان</span>
               <SearchSelect
                 value={draftOrgId}
                 onChange={setDraftOrgId}
