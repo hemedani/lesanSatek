@@ -1,3 +1,6 @@
+import { existsSync, readdirSync } from "node:fs"
+import { join } from "node:path"
+
 import { defineConfig, devices } from "@playwright/test"
 
 /**
@@ -12,16 +15,80 @@ import { defineConfig, devices } from "@playwright/test"
  *   E2E_START_BACKEND=1 pnpm test:e2e        # boots backend + frontend
  *   pnpm test:e2e                            # reuses whatever is already running
  *
- * Browser: bundled Chromium by default. If downloading browsers is not possible
- * in the current environment, use the locally installed Google Chrome:
- *   PLAYWRIGHT_CHANNEL=chrome pnpm test:e2e
+ * Browser: Playwright's bundled Chromium (`pnpm test:e2e:install`). When that
+ * download is missing — a fresh checkout, or a sandbox that cannot write to the
+ * browser cache — the config falls back to a locally installed Google Chrome so
+ * `pnpm test:e2e` still works. Force either one with
+ *   PLAYWRIGHT_CHANNEL=chrome pnpm test:e2e    # system Chrome
+ *   PLAYWRIGHT_CHANNEL=chromium pnpm test:e2e  # bundled build
  */
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3000"
 const backendURL = process.env.E2E_BACKEND_URL ?? "http://localhost:1370"
 
+/** Where Playwright unpacks the browsers it downloads. */
+function playwrightCacheDir(): string {
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH) {
+    return process.env.PLAYWRIGHT_BROWSERS_PATH
+  }
+
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? ""
+
+  if (process.platform === "darwin") {
+    return join(home, "Library", "Caches", "ms-playwright")
+  }
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? join(home, "AppData", "Local")
+    return join(localAppData, "ms-playwright")
+  }
+
+  return join(home, ".cache", "ms-playwright")
+}
+
+/**
+ * A headless run needs `chromium_headless_shell-*`, which is a separate download
+ * from `chromium-*`; scanning the cache catches both (and is version-agnostic,
+ * unlike `chromium.executablePath()`).
+ */
+function bundledChromiumInstalled(): boolean {
+  try {
+    return readdirSync(playwrightCacheDir()).some((entry) =>
+      entry.startsWith("chromium"),
+    )
+  } catch {
+    return false
+  }
+}
+
+const SYSTEM_CHROME = [
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+]
+
 /** `channel` switches Playwright to an already-installed browser binary. */
-const channel = process.env.PLAYWRIGHT_CHANNEL || undefined
+function resolveChannel(): string | undefined {
+  if (process.env.PLAYWRIGHT_CHANNEL) return process.env.PLAYWRIGHT_CHANNEL
+  if (bundledChromiumInstalled()) return undefined
+
+  if (SYSTEM_CHROME.some((path) => existsSync(path))) {
+    // The config is loaded once per worker; only the runner should speak.
+    if (!process.env.TEST_WORKER_INDEX) {
+      console.info(
+        "[e2e] Playwright's bundled Chromium is not installed — falling back " +
+          "to the system Google Chrome. Run `pnpm test:e2e:install` to download it.",
+      )
+    }
+    return "chrome"
+  }
+
+  // Neither is available: let Playwright raise its own "run playwright install".
+  return undefined
+}
+
+const channel = resolveChannel()
 
 const startBackend = process.env.E2E_START_BACKEND === "1"
 

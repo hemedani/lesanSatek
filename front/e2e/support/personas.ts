@@ -13,6 +13,7 @@ export type PersonaKey =
   | "unitHeadWarehouse"
   | "unitHeadFinance"
   | "storeHead"
+  | "storeHeadBeta"
   | "employee"
 
 export interface Persona {
@@ -71,6 +72,19 @@ export const PERSONAS: Record<PersonaKey, Persona> = {
     key: "storeHead",
     label: "رئیس فروشگاه آلفا",
     email: "store.a@lesansatek.com",
+    password: PASSWORD,
+    roleName: "StoreHead",
+    homePath: "/storehead",
+    panel: "storehead",
+  },
+  /**
+   * The second tenant. Exists so vendor isolation can be proven with a real
+   * second session instead of inferring it from the absence of foreign rows.
+   */
+  storeHeadBeta: {
+    key: "storeHeadBeta",
+    label: "رئیس فروشگاه بتا",
+    email: "store.b@lesansatek.com",
     password: PASSWORD,
     roleName: "StoreHead",
     homePath: "/storehead",

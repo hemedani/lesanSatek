@@ -41,27 +41,51 @@ export interface LesanResponse<T> {
   body: T | { message?: string }
 }
 
+/**
+ * Message the framework raises when the shared request context was overwritten
+ * by an overlapping request (see issue 18 in `e2e/README.md`). It says nothing
+ * about the role actually being missing, so the transport retries it once.
+ */
+const SHARED_CONTEXT_RACE_MESSAGE = "Active role not found"
+
 /** Minimal Lesan RPC client — same contract the Next.js Server Actions use. */
 export async function lesan<T>(
   payload: Record<string, unknown>,
   options: { token?: string } = {},
 ): Promise<LesanResponse<T>> {
-  const response = await fetch(`${BACKEND_URL}/lesan`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(options.token ? { token: options.token } : {}),
-    },
-    body: JSON.stringify(payload),
-  })
+  // `POST /lesan` is not concurrency-safe: the framework keeps the request
+  // context in a module-level singleton, so a call that overlaps another
+  // caller's can be authorised against the wrong body. A browser page left
+  // polling (the notification bell) is enough to trip it, which made the bulk
+  // archive fail with "Active role not found" only in full-suite runs.
+  // One retry settles the race; a genuine authorisation failure fails twice.
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(`${BACKEND_URL}/lesan`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(options.token ? { token: options.token } : {}),
+      },
+      body: JSON.stringify(payload),
+    })
 
-  if (!response.ok) {
-    throw new Error(
-      `Lesan call failed (${response.status}): ${await response.text()}`,
-    )
+    if (response.ok) {
+      return (await response.json()) as LesanResponse<T>
+    }
+
+    const text = await response.text()
+
+    if (
+      attempt === 0 &&
+      response.status === 501 &&
+      text.includes(SHARED_CONTEXT_RACE_MESSAGE)
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      continue
+    }
+
+    throw new Error(`Lesan call failed (${response.status}): ${text}`)
   }
-
-  return (await response.json()) as LesanResponse<T>
 }
 
 export async function loginViaApi(
@@ -139,6 +163,8 @@ function cookiesFor(
 export interface PersonaMeta {
   userId: string
   roleNames: string[]
+  /** Full role records — `scopeId` is what the store-scoped pages key on. */
+  roles: LesanRole[]
   featureNames: string[]
   units: string[]
   organizations: string[]
@@ -157,6 +183,7 @@ export interface PersonaSession {
 const metaOf = (user: LesanUser): PersonaMeta => ({
   userId: user._id,
   roleNames: (user.roles ?? []).map((r) => r.name),
+  roles: user.roles ?? [],
   featureNames: (user.features ?? []).map((f) => f.feature),
   units: (user.units ?? []).map((u) => String(u._id ?? "")).filter(Boolean),
   organizations: (user.organizations ?? [])
@@ -244,11 +271,61 @@ export function activeRoleIdFor(key: PersonaKey): string {
   return cookie.value
 }
 
+/**
+ * Lesan RPC call as a persona.
+ *
+ * IMPORTANT — never run two of these concurrently for *different* personas.
+ * The backend keeps the request context in a module-level singleton
+ * (`@hemedani/lesan/src/context.ts`), so overlapping requests overwrite each
+ * other's `user` and `body`. In practice one call then fails with
+ * "Active role not found" or — worse — is served with the other caller's scope
+ * and returns another tenant's rows. See known issue 18 in `e2e/README.md`.
+ *
+ * `Promise.all` over several calls for the *same* persona is fine: the role
+ * cannot mismatch. For different personas, `await` them one after another.
+ */
 export async function callAs<T>(
   key: PersonaKey,
   payload: Record<string, unknown>,
 ): Promise<LesanResponse<T>> {
   return lesan<T>(payload, { token: tokenFor(key) })
+}
+
+/**
+ * `count` for a model as a persona.
+ *
+ * Every Lesan act needs a `get` object, even `count`, which returns `{ qty }`
+ * regardless of the projection.
+ */
+export async function countAs(
+  key: PersonaKey,
+  model: string,
+  extra: Record<string, unknown> = {},
+  act = "count",
+): Promise<number> {
+  // `count` ignores the projection, but `countUsers` (and friends) declare
+  // `qty` explicitly and reject an empty `get`.
+  const get = act === "count" ? {} : { qty: 1 }
+
+  const result = await callAs<{ qty?: number }>(key, {
+    service: "main",
+    model,
+    act,
+    details: {
+      set: { activeRoleId: activeRoleIdFor(key), ...extra },
+      get,
+    },
+  })
+
+  if (!result.success) {
+    throw new Error(
+      `${model}.${act} failed: ${
+        (result.body as { message?: string }).message ?? "unknown"
+      }`,
+    )
+  }
+
+  return Number((result.body as { qty?: number }).qty ?? 0)
 }
 
 /**

@@ -7,6 +7,7 @@ import {
   metricValue,
   openPage,
   tableByHeaders,
+  waitForListTable,
 } from "../support/domain"
 import { expectHealthyPage, waitForStableMain, watchPageHealth } from "../support/page-health"
 
@@ -341,12 +342,14 @@ test.describe("Accounting — reports", () => {
 
   test("periods and cost centres render their tables", async ({ page }) => {
     await openPage(page, `${BASE}/periods`)
+    await waitForListTable(page)
     const periods = await tableByHeaders(page, ["کد", "وضعیت"])
     expect(periods.headers).toContain("کد")
     expect(periods.headers).toContain("وضعیت")
     expect(periods.rows.length).toBeGreaterThanOrEqual(2)
 
     await openPage(page, `${BASE}/cost-centers`)
+    await waitForListTable(page)
     const centres = await tableByHeaders(page, ["مسئول", "وضعیت"])
     expect(centres.headers).toContain("مسئول")
     expect(centres.rows.length).toBeGreaterThanOrEqual(4)

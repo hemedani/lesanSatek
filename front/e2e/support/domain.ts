@@ -165,6 +165,37 @@ export async function tableByHeaders(
   }, requiredHeaders)
 }
 
+/**
+ * Waits until the page has rendered either a table or an explicit empty state.
+ *
+ * `tableByHeaders` reads the DOM exactly once, so on a dev server — where the
+ * first hit to a route still has to compile, and a server component streams in
+ * behind `loading.tsx` — the read can land while `<main>` is still empty. That
+ * is indistinguishable from "the table is missing" and shows up as a flaky
+ * `headers: []`. Waiting for one of the two terminal states first makes the
+ * failure mean what it says.
+ */
+export async function waitForListTable(
+  page: Page,
+  timeout = 45_000,
+): Promise<void> {
+  const table = page.getByRole("main").locator("table").first()
+  // `EmptyState` renders its title as an `h3`; there is no other terminal state.
+  const emptyState = page.getByRole("main").locator("h3").first()
+
+  await expect
+    .poll(
+      async () => (await table.count()) + (await emptyState.count()),
+      { timeout, message: "the list never rendered a table or an empty state" },
+    )
+    .toBeGreaterThan(0)
+
+  await expect(
+    table,
+    "the list rendered its empty state instead of a table",
+  ).toBeVisible({ timeout })
+}
+
 /** Visible empty-state title, or "" when the page rendered content instead. */
 export async function emptyStateTitle(page: Page): Promise<string> {
   const heading = page.getByRole("main").locator("h3").first()

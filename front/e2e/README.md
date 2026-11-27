@@ -40,12 +40,17 @@ npx playwright test --project=chromium --workers=4
 
 ### Browsers
 
-`pnpm test:e2e:install` downloads the bundled Chromium. If the environment
-cannot download browsers, point Playwright at an installed Chrome:
+`pnpm test:e2e:install` downloads the bundled Chromium. The config picks a
+browser automatically:
 
-```bash
-PLAYWRIGHT_CHANNEL=chrome pnpm test:e2e
-```
+1. `PLAYWRIGHT_CHANNEL`, when set — `chrome` or `chromium`.
+2. The bundled build, when the Playwright cache holds a `chromium*` directory.
+3. Otherwise a locally installed Google Chrome, with a one-line notice.
+
+So `pnpm test:e2e` works on a fresh checkout that has Chrome even when the
+download is blocked (a sandbox that cannot write to `~/Library/Caches`, for
+instance). If neither browser is present, Playwright raises its own
+«please run `playwright install`» error.
 
 ### Mutating tests
 
@@ -96,8 +101,12 @@ Seed accounts (all use `password123`, see `support/personas.ts`):
 | `orgHead` | `orghead.a@lesansatek.com` | OrgHead (سازمان آلفا) |
 | `unitHeadWarehouse` | `wh.a@lesansatek.com` | UnitHead (انبار مرکزی آلفا) |
 | `unitHeadFinance` | `fin.a@lesansatek.com` | UnitHead (واحد مالی آلفا) |
-| `storeHead` | `store.a@lesansatek.com` | StoreHead |
+| `storeHead` | `store.a@lesansatek.com` | StoreHead (فروشگاه آلفا) |
+| `storeHeadBeta` | `store.b@lesansatek.com` | StoreHead (فروشگاه بتا) — second tenant |
 | `employee` | `lab.a@lesansatek.com` | Employee (آزمایشگاه آلفا) |
+
+`storeHeadBeta` exists purely so vendor isolation can be proven with a real
+second session instead of inferring it from the absence of foreign rows.
 
 ## Layout
 
@@ -109,10 +118,12 @@ e2e/
 │   ├── api.ts                   # Lesan RPC client, storage state, queue helpers
 │   ├── page-health.ts           # crash detection + "wait for settled content"
 │   ├── domain.ts                # Persian numbers, entity counts, table lookup
+│   ├── correspondence.ts        # letters: create/refer/sign, inbox totals, stats
 │   ├── a11y.ts                  # finds form controls with no accessible name
 │   └── new-request-form.ts      # selectors for the new-request form
 └── specs/
     ├── auth.spec.ts                     # login / logout / guards
+    ├── public-pages.spec.ts             # marketing pages, docs, registration
     ├── navigation-smoke.spec.ts         # crawls every sidebar route per persona
     ├── unit-head-pending-approvals.spec.ts  # regression: "در انتظار تأیید"
     ├── admin-master-data.spec.ts        # every admin catalogue: list/search/create/edit
@@ -123,7 +134,21 @@ e2e/
     ├── panels.spec.ts                   # admin / orghead / storehead / employee data
     ├── a11y-forms.spec.ts               # every create-form control has a name
     ├── purchasing-lifecycle.spec.ts     # create draft → approve (opt-in)
-    └── ui-shell.spec.ts                 # RTL, active nav, palette, mobile drawer
+    ├── ui-shell.spec.ts                 # RTL, active nav, palette, mobile drawer
+    ├── correspondence.spec.ts           # route crawl, inbox tabs, compose validation
+    ├── correspondence-document.spec.ts  # letter sheet, info, timeline, confidentiality
+    ├── correspondence-inbox.spec.ts     # outbox filters, pagination, drafts, bulk bar
+    ├── correspondence-tasks.spec.ts     # routing tasks + notification bell
+    ├── correspondence-reports.spec.ts   # stat cards, charts, date range, automation
+    ├── correspondence-permissions.spec.ts  # who may do what, cross-panel guards
+    ├── correspondence-lifecycle.spec.ts # compose → register → refer → sign (opt-in)
+    ├── correspondence-settings.spec.ts  # category/template/rule CRUD (opt-in)
+    ├── admin-panel.spec.ts              # dashboard, users, processes, procurement chain
+    ├── orghead-panel.spec.ts            # organisation tree, people, settings, scoping
+    ├── unit-head-panel.spec.ts          # unit dashboard, stock, consumption, queues
+    ├── storehead-vendor.spec.ts         # the vendor panel, end to end
+    ├── orghead-user-roles.spec.ts       # role + scope editor on the org-head user pages
+    └── resilience.spec.ts               # unknown / malformed ids, stale sessions
 ```
 
 ## What the domain suites assert
@@ -135,14 +160,37 @@ cannot see:
 | Suite | Key invariants |
 |---|---|
 | `admin-master-data` | list count agrees with rendered cards; search reaches the URL and filters; edit forms arrive prefilled; delete asks first |
+| `public-pages` | every anonymous route returns 200 with exactly one `<h1>` and real copy; the docs hub links every guide and no guide is a stub; registration rejects empty, malformed and duplicate input and can still create an account; a signed-in visitor is bounced off `/login` and `/register` |
 | `accounting` | every journal entry balances (debit === credit); entry totals equal the sum of their lines; trial balance grand total balances and equals the sum of leaf accounts; quick ranges resolve to the **Jalali** month; non-finance units are denied |
 | `inventory` | received = accepted + rejected per receipt line; consumption of N units leaves a −N movement; a unit with no stock shows the empty state instead of another unit's rows |
 | `procurement` | every tender lists its offers; every receipt has line items; receipts and payment orders are 1:1; store-head counters match the rows below them |
-| `budget` | remaining = allocated − committed − consumed per line; summaries equal the sum of lines; utilisation stays within 0–100% |
+| `budget` | each header figure equals the sum of the line cards to the rial; `remaining ≤ allocated − spent` per line with a non-negative implied commitment; the budget-lines summary and the finance dashboard report identical totals; utilisation stays within 0–100% |
+| `correspondence-document` | the sheet, the info panel and the timeline all render for a real letter; «سری» letters hide their body; read-only statuses say so |
+| `correspondence-inbox` | tab counts equal `getInbox` totals; every filter round-trips through the URL and resets together; the bulk bar appears only with a selection and demands a reason before cancelling |
+| `correspondence-tasks` | the task centre groups by due date and refuses to reject without a reason; the bell badge equals `correspondenceNotification.count` and mark-all-read clears it |
+| `correspondence-reports` | each stat card equals `correspondence.getStats`; the chart containers render; the automation dialog reports what it did |
+| `correspondence-permissions` | an employee may reply but not edit/delete/refer; a store head is redirected out of `/orghead` and denied correspondence data |
+| `admin-panel` | dashboard KPIs equal the API counts; every management card opens a page with a heading; user/roles/relations forms arrive populated and validate before writing; the procurement chain detail pages agree with their lists |
+| `orghead-panel` | the head sees only their own organisation's units and members (a strict subset of what the admin sees, no foreign org in any row); the org chart draws every unit; the settings form is bound to the head's own org and refuses an empty name |
+| `orghead-user-roles` | the edit-user form offers only a role and the head's own units — no organisation or scope field the backend would overwrite; the add-user form hides the fields the backend fills in |
+| `unit-head-panel` | dashboard counters equal the queues they link to; `مجموع موجودی` equals the sum of the group subtotals and their sizes the item count; `میانگین هر رکورد` equals total ÷ records; inbound + outbound equals the movement count; a finance unit head sees none of the warehouse's stock |
+| `storehead-vendor` | dashboard KPIs equal the API; tender KPIs equal `tender.count`; a bid is only offered on an open tender; two stores share no catalogue rows or purchase requests |
+| `resilience` | a deep link to an id that cannot exist renders the Persian not-found state with a way back in every panel — including a malformed, non-ObjectId id; the accounting detail routes are pinned as the exception; a tampered session token lands on a usable login form instead of a blank shell or a redirect loop |
 
 ## Conventions
 
+- **Never `Promise.all` two API calls for different personas.** The backend
+  shares one request context between overlapping calls (known issue 18), so the
+  results are silently wrong. `await` them one after another.
 - **Prefer role/label selectors** (`getByRole`, `getByLabel`) over CSS.
+- **Put `test.fail()` inside the test body, never before `test(...)`.** Called
+  outside a test, Playwright applies the annotation to the whole enclosing
+  `describe`, so every neighbouring test is reported as "expected to fail, but
+  passed" the moment it goes green.
+- **Scope `a[href]` lookups to `:visible`.** The responsive nav renders a second,
+  hidden copy of every sidebar link inside `<main>`, so a bare
+  `main a[href="/admin/users"]` can resolve to an off-screen duplicate and fail
+  with `unexpected value "hidden"`.
 - **Never hard-code record ids** — fetch them from the API helpers so the suite
   survives reseeding.
 - **Cross-check the UI against the API** where it matters (e.g. the pending list
@@ -165,9 +213,13 @@ cannot see:
 2. The command palette filtered on the route href only, so it was unsearchable
    by its Persian label (fixed).
 3. Panel root links stayed highlighted on every child route (fixed).
-4. Backend error messages are surfaced verbatim and are English
-   (e.g. `Your password is incorrect!`) — the login form shows English text in
-   an otherwise Persian UI. Not fixed; needs a message map.
+4. **Fixed — backend errors speak Persian.** The backend throws English
+   sentences (`throwError("Your password is incorrect!")`) and they used to
+   reach the UI verbatim. `src/lib/action-errors.ts` now maps ~60 of them and
+   collapses Lesan validator errors (`At path: set.x -- Expected…`) into
+   «اطلاعات ارسالی معتبر نیست». The login and register forms route every
+   failure through `resolveActionErrorMessage`; unmapped messages still show
+   raw so a gap is visible rather than silent.
 5. The location picker's longitude/latitude inputs and the role editor on
    `/orghead/users/add` used raw `<label>` + `<input>`/`<select>` without
    `htmlFor`/`id` (fixed — guarded by `specs/a11y-forms.spec.ts`).
@@ -183,7 +235,158 @@ cannot see:
    `tenderReadMatch` scope as `gets`.
 9. `/storehead/tenders` passed `activeRoleId: ""` to every API call instead of
    reading the cookie — fixed (the backend rejects an empty role).
-10. **Still open:** roughly 40 other hand-rolled `<label>` elements (dialogs for
-    inventory adjust/transfer, tender creation, process relations, org settings,
-    step approval) are not bound to their control. They live inside modals, which
-    `a11y-forms.spec.ts` does not crawl yet. Worth a dedicated sweep.
+10. **Fixed — dialog labels are bound to their controls.** `SearchSelect`'s
+    trigger showed only a placeholder, so assistive tech announced
+    «انتخاب کنید…» for every select and the dialogs' hand-rolled `<label>`
+    pointed at nothing. The trigger now takes its accessible name from `label`
+    (falling back to the placeholder), the tender dialog / process scope fields /
+    relation modal / step-approval panel bind their inputs with `id`+`htmlFor`,
+    and `JalaliDatePicker` accepts `id`/`aria-label`. The only `<label>`
+    elements left in `src/components` wrap their own checkbox, which associates
+    implicitly.
+11. **Fixed — the reports dashboard renders for every role that may see it.**
+    `src/lib/lesan-action.ts` always sent `get: {}` when a caller passed no
+    projection, and `correspondence.getStats` declares no `get` at all, so every
+    call died with «At path: get -- Expected a value of type never». The helper
+    now omits the key when the caller passes `undefined`, which the `getStats`
+    action does. The page also gates on `canViewCorrespondenceReports` with an
+    `AccessDenied` fallback instead of dumping a raw backend message.
+
+    A system administrator belongs to no organization, so
+    `resolveOrganizationId` returned nothing and the page dead-ended on
+    «سازمانی برای نمایش گزارش یافت نشد.». It now lists the organizations and
+    charts the chosen one (`?org=<id>`), keeping the choice through the date
+    filters; `?org=` is only honoured for `Manager`/`Admin`, so a scoped role
+    cannot point it at another tenant.
+12. **Fixed — the organisation head can open the reports.** The seed now grants
+    `canViewCorrespondenceReports` to `orghead.a@`, and a role without the
+    feature gets the `AccessDenied` panel rather than a page of denied numbers
+    (`correspondence-reports.spec.ts` covers both branches).
+13. **Fixed — template preview renders.** `correspondenceTemplate.renderPreview`
+    declared `values: optional(object({}))`, and an empty struct rejects every
+    key («Expected a value of type `never`»), so the picker's
+    `{ _id, values: { name: "…" } }` was always refused and the dialog showed
+    «پیش‌نمایشی موجود نیست.». The field now accepts an open map (`any()`) and
+    `renderPreviewFn` normalises it to `Record<string, string>`, ignoring
+    non-scalar entries. Verified: `values: { name: "علی" }` →
+    `{ subject: "موضوع علی", missing: [] }`; no values →
+    `{ subject: "موضوع {{name}}", missing: ["name"] }`.
+14. **Fixed — the store catalogue search works.** `stuff.gets` appended
+    `{ $match: { $text: … } }` after the store-scope stage, and MongoDB only
+    accepts `$text` in the first stage. On top of that the model declared
+    `{ name: "text" }` while `stuff` has no `name` field — the display name lives
+    on the embedded `ware` — so the index covered nothing. The `$text` stage is
+    now unshifted to the front, the index covers `ware.{name,enName,brand,irc}`,
+    `barcode` and `qrc`, and `stuff.count` honours the same scope and search
+    (it used to count the whole catalogue for every role).
+15. **Fixed — `/admin` is gated on the server, from the token.**
+    `app/admin/layout.tsx` refuses to render `children` for a role outside
+    `Manager`/`Admin`/`OrgHead`, so `/admin/users` no longer streams the user
+    directory into a store head's HTML (the client `AuthGuard` then redirects to
+    that role's own panel). The gate reads the roles from the **httpOnly session
+    token**, not from `satek_roleName` — see issue 24. `user.gets` is also scoped
+    by `userReadFilter`: `OrgHead` → its organization, `UnitHead` → its unit,
+    everyone else → themselves.
+16. **Fixed — the vendor dashboard counts instead of sampling.** `/storehead`
+    used `gets(limit: 1).length` for «مناقصات باز» and «پیشنهادهای من», so the
+    KPIs never exceeded ۱. `tender.count` and a new `tenderOffer.count` act
+    (`back/src/tenderOffer/count/`) return real totals and the cards render
+    `qty`.
+17. **Fixed — the committed amount is rendered.** `budgetLine.remainingBudget`
+    is persisted as `totalAllocated − totalEncumbered − totalSpent` (see
+    `budgetLine/add`, `budgetEncumbrance/{add,release,convertToSpend}` and
+    `paymentOrder/markPaid`), but `/unit-head/finance/budget-lines` fetched
+    `totalEncumbered` and then dropped it, so a user reconciling the visible
+    numbers saw a hole (۵٬۳۰۰٬۰۰۰ on `BUD-A-004`) with no explanation. Both the
+    KPI row («مجموع تعهد») and every card («تعهد شده») now show it, and
+    `budget.spec.ts` asserts the strict identity
+    `allocated − committed − spent = remaining` per card and for the header.
+18. **Still open — CRITICAL: concurrent requests share one context object.**
+    The framework keeps the request context in a module-level singleton
+    (`let context` in `@hemedani/lesan/0.2.4/src/context.ts`, exposed as
+    `coreApp.contextFns.getContextModel()`), and `grantAccess`/`setUser` read
+    the authenticated user from it. When two `POST /lesan` requests overlap, the
+    second overwrites the first's `user` and `body`, so the first is then
+    authorised against the *other* caller's identity and query.
+
+    Measured with two personas (organisation head vs. system admin) firing
+    `unit.gets` simultaneously, 25 rounds, ~50 % of rounds go wrong:
+
+    ```
+    round 1: head request failed — "Active role not found"
+    round 2: head saw 7 foreign unit(s) — …بتا@سازمان بتا (all seven بتا units)
+    round 4: head saw 7 foreign unit(s) — …بتا@سازمان بتا
+    ```
+
+    Round 2/4 is a **cross-tenant data leak**, not just an error: an
+    organisation-scoped role receives the other organisation's units. The same
+    mechanism can serve any request with another user's `activeRoleId`, so
+    every permission check is only correct while requests are strictly
+    sequential.
+
+    Pinned by `test.fail()` in `orghead-panel.spec.ts` ("concurrent requests
+    never borrow another tenant's session"). Because of this, **the suite never
+    issues two Lesan calls for different personas concurrently** — see the note
+    on `callAs` in `support/api.ts`. Fixing it needs a per-request context in
+    the framework (e.g. `AsyncLocalStorage`); it cannot be corrected in
+    `back/`.
+19. **Fixed — every public page has its own title and description.** The 12
+    anonymous routes used to inherit the layout's single `<title>ساتک</title>`,
+    so tabs, bookmarks and search results were indistinguishable. Each now
+    exports `metadata`, the 8 docs pages derive theirs from the help topic, and
+    `public-pages.spec.ts` asserts the titles are unique instead of pinning the
+    duplication.
+20. **Fixed — the bulk toolbar matches the backend.** The inbox offered
+    «بایگانی» to the organisation head while `assertFeatureScoped(actor, doc,
+    "canArchiveCorrespondence")` (`back/src/correspondence/service.ts:2176`)
+    refused every selected letter, so `bulkAction` returned
+    `{"succeeded": [], "failed": [{"error": "You cant do this"}]}` and nothing was
+    archived. Two changes: `permissionsFromUser` no longer treats `OrgHead` as a
+    feature super-user (only `Manager`/`Admin` bypass features, matching the
+    backend's `isScopeBypass`), and the seed now grants the correspondence
+    features to the organisation head. Verified: `bulkAction` with
+    `action: "archive"` returns `{ succeeded: [...], failed: [] }` and the letter
+    persists as `Archived`.
+21. **Fixed — missing records stay inside the app.** The accounting detail
+    routes call Next's `notFound()`, and the app shipped no `not-found.tsx`, so a
+    missing record rendered the framework's English
+    «404 | This page could not be found.» with no `<main>`, no sidebar and no way
+    back. Added `app/not-found.tsx` plus a boundary for every panel
+    (`app/{admin,orghead,storehead,unit-head,requests,ordinary}/not-found.tsx`),
+    all rendering one `NotFoundState` component, so the panel chrome survives and
+    «بازگشت به داشبورد» is one click away.
+22. **Fixed — «خواندن همه» clears every notification in one call.** The real
+    cause was not the missing `projection` but the model:
+    `correspondenceNotification.payload` was declared `optional(object({}))`, and
+    an empty struct makes Lesan build the pure projection as `payload: {}`, which
+    MongoDB rejects («An empty sub-projection is not a valid value») on every
+    `findOneAndUpdate` — *after* the write had landed. Each click therefore
+    marked exactly one row and returned an error (measured: unread
+    14 → 13 → 12 → 11). Five other models carried the same declaration
+    (`correspondence.details`, `correspondenceRouting.metadata`,
+    `correspondenceRule.params`, `correspondenceLink.snapshot`,
+    `purchasingRequest.details`); all six now use `optional(any())`. Verified:
+    one call returns `{ updated: 15 }` and the unread count drops to 0.23. **Fixed — every document records `createdAt` / `updatedAt`.** Every list in
+    the app sorts by `createdAt` («جدیدترین») and several show a «تاریخ ایجاد»
+    column, but most `add` acts hand-write their validator instead of spreading
+    `<model>_pure`. `createUpdateAt` declares
+    `optional(defaulted(date(), () => new Date()))`, and superstruct only fires
+    that default for fields the *act's* validator actually contains — so those
+    documents were inserted with no timestamp at all. Measured before the fix:
+    22/22 purchasing requests and 789 rows across 27 collections had none, which
+    is why "newest first" silently degraded to insertion order and dates
+    rendered «—» (the seed wrote timestamps by hand, hiding the gap).
+
+    `back/utils/modelTimestamps.ts` now wraps `insertOne`/`insertMany`/`$set`
+    updates for every model at the boundary in `back/mod.ts`, so no write path
+    can skip them and an act that sets its own value keeps it. Existing rows
+    were repaired from the ObjectId's embedded second by
+    `ignore-scripts/_backfill_timestamps.js`.
+24. **Fixed — the `/admin` gate no longer trusts a writable cookie.**
+    `satek_roleName` is `httpOnly: false` on purpose (the UI switches the active
+    role without a round-trip), which also makes it client-writable: setting it
+    to `Admin` used to let a store head through the server gate in
+    `app/admin/layout.tsx`. The layout now derives the role names from the
+    httpOnly session token (`src/lib/token-roles.ts`, payload only — the backend
+    verifies the signature on every data call), and uses the active-role cookie
+    merely to pick which panel to send a denied visitor back to.

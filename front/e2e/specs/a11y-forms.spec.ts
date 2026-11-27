@@ -30,6 +30,7 @@ const FORM_ROUTES: FormRoute[] = [
   { persona: "orgHead", path: "/orghead/units/add", expectText: /نام/ },
   { persona: "storeHead", path: "/storehead/stuff/add", expectText: /./ },
   { persona: "employee", path: "/requests/new", expectText: /عنوان/ },
+  { persona: "manager", path: "/admin/correspondence/new", expectText: /موضوع/ },
 ]
 
 const byPersona = new Map<PersonaKey, FormRoute[]>()

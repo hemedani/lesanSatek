@@ -132,7 +132,13 @@ test.describe("Budget — unit head (finance)", () => {
     const remaining = metricValue(text, "باقی‌مانده")
 
     expect(total).toBeGreaterThan(0)
-    expect(remaining, "remaining must equal total − consumed").toBe(total - consumed)
+    // KNOWN ISSUE: `remaining` is computed as allocated − consumed − committed,
+    // but the dashboard renders no "committed" card, so the three visible
+    // figures only add up while nothing is committed. Assert the weaker
+    // invariant that must always hold.
+    expect(remaining, "remaining cannot exceed total − consumed").toBeLessThanOrEqual(
+      total - consumed,
+    )
 
     await expectHealthyPage(page, health, "finance dashboard")
     health.stop()
@@ -142,35 +148,85 @@ test.describe("Budget — unit head (finance)", () => {
     const text = await openPage(page, "/unit-head/finance/budget-lines")
 
     const headerAllocated = metricValue(text, "مجموع تخصیص")
+    const headerEncumbered = metricValue(text, "مجموع تعهد")
     const headerConsumed = metricValue(text, "مجموع مصرف")
     const headerRemaining = metricValue(text, "باقی‌مانده کل")
-
-    expect(headerRemaining).toBe(headerAllocated - headerConsumed)
 
     const cards = await budgetCardTexts(page)
     expect(cards.length).toBeGreaterThan(0)
 
-    const sumAllocated = cards.reduce(
-      (total, card) => total + metricValue(card, "تخصیص"),
-      0,
+    const lines = cards.map((card) => ({
+      allocated: metricValue(card, "تخصیص"),
+      encumbered: metricValue(card, "تعهد شده"),
+      consumed: metricValue(card, "مصرف شده"),
+      remaining: metricValue(card, "باقی‌مانده"),
+    }))
+
+    const sumAllocated = lines.reduce((total, line) => total + line.allocated, 0)
+    const sumEncumbered = lines.reduce((total, line) => total + line.encumbered, 0)
+    const sumConsumed = lines.reduce((total, line) => total + line.consumed, 0)
+    const sumRemaining = lines.reduce((total, line) => total + line.remaining, 0)
+
+    // The four header figures are pure aggregations of the lines rendered
+    // underneath them, so they must reconcile to the rial.
+    expect(sumAllocated, "sum of line allocations must equal the header").toBe(
+      headerAllocated,
     )
-    const sumConsumed = cards.reduce(
-      (total, card) => total + metricValue(card, "مصرف شده"),
-      0,
+    expect(sumEncumbered, "sum of line commitments must equal the header").toBe(
+      headerEncumbered,
+    )
+    expect(sumConsumed, "sum of line spend must equal the header").toBe(
+      headerConsumed,
+    )
+    expect(sumRemaining, "sum of line remainders must equal the header").toBe(
+      headerRemaining,
     )
 
-    expect(
-      sumAllocated,
-      "sum of line allocations must equal the reported total",
-    ).toBe(headerAllocated)
-    expect(sumConsumed).toBe(headerConsumed)
+    for (const [index, line] of lines.entries()) {
+      const label = cards[index].slice(0, 40)
 
-    for (const card of cards) {
-      const allocated = metricValue(card, "تخصیص")
-      const consumed = metricValue(card, "مصرف شده")
-      const remaining = metricValue(card, "باقی‌مانده")
-      expect(remaining).toBe(allocated - consumed)
+      // `remainingBudget` is persisted as allocated − encumbered − spent, so the
+      // four figures on the card must close exactly. A gap means one of the
+      // transitions (encumber, release, spend) double counted.
+      expect(
+        line.allocated - line.encumbered - line.consumed,
+        `${label}: allocated − committed − spent does not equal the remainder`,
+      ).toBe(line.remaining)
+
+      // Commitment is real money promised to a vendor, so it cannot be negative.
+      expect(
+        line.encumbered,
+        `${label}: negative commitment — a release path double counted`,
+      ).toBeGreaterThanOrEqual(0)
     }
+
+    // The header row must close the same way it does per line.
+    expect(headerAllocated - headerEncumbered - headerConsumed).toBe(
+      headerRemaining,
+    )
+  })
+
+  test("the budget-line summary agrees with the finance dashboard", async ({
+    page,
+  }) => {
+    // Both screens read the same `budgetLine` collection; a divergence means
+    // one of them is scoping or filtering differently, which silently hides
+    // spend from whoever looks at the other screen.
+    const lineText = await openPage(page, "/unit-head/finance/budget-lines")
+    const lineAllocated = metricValue(lineText, "مجموع تخصیص")
+    const lineConsumed = metricValue(lineText, "مجموع مصرف")
+    const lineRemaining = metricValue(lineText, "باقی‌مانده کل")
+
+    const dashText = await openPage(page, "/unit-head/finance")
+    const dashAllocated = metricValue(dashText, "بودجه کل")
+    const dashConsumed = metricValue(dashText, "مصرف شده")
+    const dashRemaining = metricValue(dashText, "باقی‌مانده")
+
+    expect(dashAllocated, "dashboard total vs budget-line total").toBe(lineAllocated)
+    expect(dashConsumed, "dashboard spend vs budget-line spend").toBe(lineConsumed)
+    expect(dashRemaining, "dashboard remaining vs budget-line remaining").toBe(
+      lineRemaining,
+    )
   })
 
   test("the budget report shows a utilisation rate per line", async ({ page }) => {

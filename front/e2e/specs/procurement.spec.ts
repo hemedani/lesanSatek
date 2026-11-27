@@ -1,8 +1,9 @@
 import { expect, test } from "@playwright/test"
 
-import { storageStateFor } from "../support/api"
+import { countAs, readPersonaMeta, storageStateFor } from "../support/api"
 import {
   entityIds,
+  faDigits,
   faNumber,
   metricValue,
   openFirstDetail,
@@ -31,41 +32,72 @@ test.describe("Procurement — admin", () => {
       page.getByRole("heading", { level: 1, name: "درخواست‌های خرید" }),
     ).toBeVisible()
 
+    // The seed ships twelve requests and the mutating specs add a few, so the
+    // assertions are floors rather than exact counts — but the badge and the
+    // rows still have to agree that the list is populated.
     const ids = await entityIds(page, "/admin/purchasing-requests")
-    expect(ids.length).toBeGreaterThanOrEqual(12)
-    expect(text).toMatch(/۱۲ درخواست/)
+    expect(ids.length, "the list must render the seeded requests").toBeGreaterThanOrEqual(
+      12,
+    )
+
+    const badge = /(\d+|[۰-۹]+)\s*درخواست خرید/.exec(text.replace(/\n/g, " "))
+    expect(badge, "the header badge is missing").toBeTruthy()
+    expect(faNumber(badge![1])).toBeGreaterThanOrEqual(12)
 
     await expectHealthyPage(page, health, "admin purchasing requests")
     health.stop()
   })
 
   test("filtering by status narrows the request list", async ({ page }) => {
+    const PAGE_SIZE = 20
     await openPage(page, "/admin/purchasing-requests")
     const before = (await entityIds(page, "/admin/purchasing-requests")).length
+    expect(before).toBeGreaterThan(0)
 
     await page.getByLabel("فیلتر بر اساس وضعیت", { exact: true }).click()
-    await page.getByRole("option").nth(1).click()
+    await page
+      .getByRole("option", { name: "در انتظار بررسی", exact: true })
+      .click()
+
+    // Compare against the backend's own count for that status rather than the
+    // unfiltered length: once a status fills a page the two are equal, so a
+    // "must shrink" assertion fails on perfectly healthy data.
+    const pending = await countAs("manager", "purchasingRequest", {
+      status: "Pending",
+    })
+    await expect(page).toHaveURL(/status=Pending/)
 
     await expect
       .poll(
         async () => (await entityIds(page, "/admin/purchasing-requests")).length,
-        { message: "status filter did not change the list" },
+        { message: "the status filter did not apply" },
       )
-      .toBeLessThan(before)
+      .toBe(Math.min(pending, PAGE_SIZE))
   })
 
   test("a request detail shows its process progress and approval trail", async ({
     page,
   }) => {
     const health = watchPageHealth(page)
-    await openFirstDetail(
-      page,
-      "/admin/purchasing-requests",
-      /^\/admin\/purchasing-requests\/[a-f0-9]{24}$/,
-    )
+    await openPage(page, "/admin/purchasing-requests")
 
-    const text = await waitForStableMain(page)
-    expect(text).toContain("پیشرفت فرآیند")
+    const ids = await entityIds(page, "/admin/purchasing-requests")
+    expect(ids.length, "the request list rendered no detail links").toBeGreaterThan(0)
+
+    // A draft that has not been routed to a process yet has nothing to draw —
+    // the detail page explains that instead of rendering an empty hero. Walk
+    // the list until a routed request shows up.
+    let text = ""
+    for (const id of ids) {
+      await page.goto(`/admin/purchasing-requests/${id}`)
+      text = await waitForStableMain(page)
+      if (text.includes("پیشرفت فرآیند")) break
+    }
+
+    expect(
+      text,
+      "no request in the list exposed its process progress",
+    ).toContain("پیشرفت فرآیند")
     expect(text).toMatch(/مرحله \d+ از \d+/)
 
     await expectHealthyPage(page, health, "request detail")
@@ -83,7 +115,16 @@ test.describe("Procurement — admin", () => {
       const text = await waitForStableMain(page)
 
       expect(text, `tender ${id} renders no offers section`).toContain("پیشنهاد")
-      expect(text).toMatch(/پذیرفته|رد شده/)
+
+      // A tender that was just created legitimately has no bids yet, so a
+      // decision badge is only required once the tender declares an offer.
+      const declared = /(\d+|[۰-۹]+)\s*پیشنهاد/.exec(text.replace(/\n/g, " "))
+      const offerCount = declared ? faNumber(declared[1]) : 0
+      if (offerCount > 0) {
+        expect(text, `tender ${id} shows offers without a decision`).toMatch(
+          /پذیرفته|رد شده|در انتظار بررسی/,
+        )
+      }
     }
   })
 
@@ -226,10 +267,33 @@ test.describe("Procurement — employee", () => {
     ).toBeVisible()
 
     const total = metricValue(text, "کل درخواست‌ها")
-    const ids = await entityIds(page, "/requests")
+    const { userId } = readPersonaMeta("employee")
 
+    // The counter must be the backend's own count for this requester.
+    const apiTotal = await countAs("employee", "purchasingRequest", {
+      requesterId: userId,
+    })
+    expect(total).toBe(apiTotal)
     expect(total).toBeGreaterThan(0)
-    expect(ids.length).toBe(total)
+
+    // The list paginates at twelve, so page one renders at most that many and
+    // the remainder is reachable through the pager. Comparing `ids.length`
+    // against `total` only held while the employee had twelve or fewer.
+    const PAGE_SIZE = 12
+    const firstPage = await entityIds(page, "/requests")
+    expect(firstPage.length).toBe(Math.min(total, PAGE_SIZE))
+
+    if (total > PAGE_SIZE) {
+      await page.locator('main a[href*="page=2"]').first().click()
+      await expect(page).toHaveURL(/page=2/)
+
+      const secondPage = await entityIds(page, "/requests")
+      expect(secondPage.length).toBe(total - PAGE_SIZE)
+      expect(
+        new Set([...firstPage, ...secondPage]).size,
+        "the two pages must not repeat a request",
+      ).toBe(total)
+    }
   })
 
   test("a request detail shows the step-by-step workflow", async ({ page }) => {
