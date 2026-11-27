@@ -9,7 +9,9 @@ import { clearSession } from "@/app/actions/auth/clearSession"
 import { useAuthStore } from "@/stores/authStore"
 import { ACTIVE_ROLE_COOKIE, readClientCookie } from "@/lib/session-cookies"
 
-const ADMIN_ROLES = ["Manager", "Admin", "OrgHead", "StoreHead"]
+// Mirrors `requiredRole` for the admin panel in `lib/roles.ts`; a store head
+// belongs in `/storehead`, not in the system-administration panel.
+const ADMIN_ROLES = ["Manager", "Admin", "OrgHead"]
 
 function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter()
