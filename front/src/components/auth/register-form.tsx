@@ -11,6 +11,7 @@ import { Form } from "@/components/ui/form"
 import { AuthInput } from "@/components/auth/auth-input"
 import { AuthButton } from "@/components/auth/auth-button"
 import { register } from "@/app/actions/auth/register"
+import { resolveActionErrorMessage } from "@/lib/action-errors"
 
 const registerSchema = z.object({
   first_name: z.string().min(1, "نام را وارد کنید"),
@@ -55,7 +56,9 @@ function RegisterForm() {
       setSuccess(true)
       setTimeout(() => router.push("/login"), 2000)
     } else {
-      setError(result.body?.message || "خطا در ثبت‌نام")
+      setError(
+        resolveActionErrorMessage(result.body?.message, "خطا در ثبت‌نام"),
+      )
     }
   }
 

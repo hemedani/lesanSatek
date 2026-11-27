@@ -13,6 +13,7 @@ import { AuthButton } from "@/components/auth/auth-button"
 import { login } from "@/app/actions/auth/login"
 import { useAuthStore } from "@/stores/authStore"
 import { ACTIVE_ROLE_COOKIE, writeClientCookie } from "@/lib/session-cookies"
+import { resolveActionErrorMessage } from "@/lib/action-errors"
 
 const loginSchema = z.object({
   email: z.string().min(1, "ایمیل یا شماره موبایل را وارد کنید"),
@@ -54,7 +55,12 @@ function LoginForm() {
       const isSafeRedirect = !!redirect && redirect.startsWith(defaultPanel)
       router.push(isSafeRedirect ? redirect : defaultPanel)
     } else {
-      setError(result.body?.message || "ایمیل یا رمز عبور اشتباه است")
+      setError(
+        resolveActionErrorMessage(
+          result.body?.message,
+          "ایمیل یا رمز عبور اشتباه است",
+        ),
+      )
     }
   }
 
