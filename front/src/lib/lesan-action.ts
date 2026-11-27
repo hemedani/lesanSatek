@@ -8,13 +8,17 @@ export async function runLesanAction(
   model: string,
   act: string,
   data: object,
-  getSelection: object,
+  getSelection: object | undefined,
   fallbackMessage: string,
 ): Promise<LesanActionResult> {
   try {
     const token = await getToken()
     const activeRoleId = await getActiveRoleId()
     const payload = data as Record<string, unknown>
+    // Most acts declare `get` as an object and expect it to be present, even
+    // when nothing is projected (`count` rejects a missing `get`). A few
+    // declare it as `never` and reject any value at all (`getStats`). Callers
+    // that hit the second kind signal it by passing `undefined`.
     const result = await AppApi(undefined, token).send({
       service: "main",
       model,
@@ -28,7 +32,7 @@ export async function runLesanAction(
             ? { activeRoleId: payload.activeRoleId }
             : {}),
         },
-        get: getSelection,
+        ...(getSelection === undefined ? {} : { get: getSelection }),
       },
     } as never)
 

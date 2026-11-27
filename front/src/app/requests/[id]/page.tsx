@@ -20,6 +20,7 @@ import {
   CreditCard,
   Zap,
   PackageCheck,
+  Workflow,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -536,7 +537,7 @@ export default async function RequestDetailPage({
       </Card>
 
       {/* ── 2. Process progress (hero) ────────────────────────────── */}
-      {sortedSteps.length > 0 && (
+      {sortedSteps.length > 0 ? (
         <WorkflowVisualizer
           steps={sortedSteps}
           currentStepIndex={currentStepIdx}
@@ -544,6 +545,20 @@ export default async function RequestDetailPage({
           approvals={approvals}
           stepResponsibleUnits={stepResponsibleUnits}
         />
+      ) : (
+        // A Draft has no process yet, so there are no steps to draw. Saying so
+        // is better than dropping the section: the detail page used to leave a
+        // silent hole where the workflow should be.
+        <SectionCard
+          icon={Workflow}
+          title="گردش کار درخواست"
+          iconClassName="bg-electric-iris/10 text-electric-iris ring-electric-iris/15"
+        >
+          <p className="text-body-sm leading-7 text-moonlight/70">
+            این درخواست هنوز به فرآیندی متصل نشده است. پس از ارسال درخواست،
+            مراحل تأیید و وضعیت هر مرحله در همین بخش نمایش داده می‌شود.
+          </p>
+        </SectionCard>
       )}
 
       {/* ── 3. Main content (two-column) ──────────────────────────── */}
