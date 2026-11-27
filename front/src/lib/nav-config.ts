@@ -39,6 +39,9 @@ import {
   Landmark,
   Handshake,
   PlusCircle,
+  Mail,
+  Send,
+  FileEdit,
   type LucideIcon,
 } from "lucide-react"
 
@@ -108,6 +111,21 @@ const adminSections: NavSection[] = [
     ],
   },
   {
+    label: "مکاتبات",
+    items: [
+      { label: "همه مکاتبات", href: "/admin/correspondence", icon: Mail },
+      { label: "وظایف من", href: "/admin/correspondence/tasks", icon: ClipboardList },
+      { label: "قالب‌ها و قواعد", href: "/admin/correspondence/settings", icon: Settings, requiredFeature: "canManageCorrespondenceTemplates" },
+      { label: "گزارش مکاتبات", href: "/admin/correspondence/reports", icon: FileBarChart, requiredFeature: "canViewCorrespondenceReports" },
+      {
+        label: "مکاتبه جدید",
+        href: "/admin/correspondence/new",
+        icon: PlusCircle,
+        allowedRoles: ["Manager", "Admin"],
+      },
+    ],
+  },
+  {
     label: "کالا و انبار",
     items: [
       { label: "انواع کالا", href: "/admin/ware-types", icon: FolderTree },
@@ -172,6 +190,21 @@ const orgheadSections: NavSection[] = [
     ],
   },
   {
+    label: "مکاتبات",
+    items: [
+      { label: "صندوق ورودی", href: "/orghead/correspondence", icon: Mail },
+      { label: "وظایف من", href: "/orghead/correspondence/tasks", icon: ClipboardList },
+      { label: "قالب‌ها و قواعد", href: "/orghead/correspondence/settings", icon: Settings, requiredFeature: "canManageCorrespondenceTemplates" },
+      { label: "گزارش مکاتبات", href: "/orghead/correspondence/reports", icon: FileBarChart, requiredFeature: "canViewCorrespondenceReports" },
+      {
+        label: "مکاتبه جدید",
+        href: "/orghead/correspondence/new",
+        icon: PlusCircle,
+        allowedRoles: ["Manager", "Admin", "OrgHead"],
+      },
+    ],
+  },
+  {
     label: "انبارداری",
     items: [
       { label: "موجودی", href: "/orghead/inventory", icon: Warehouse },
@@ -223,6 +256,20 @@ const unitHeadSections: NavSection[] = [
     ],
   },
   {
+    label: "مکاتبات",
+    items: [
+      { label: "صندوق ورودی", href: "/unit-head/correspondence", icon: Mail },
+      { label: "وظایف من", href: "/unit-head/correspondence/tasks", icon: ClipboardList },
+      { label: "گزارش مکاتبات", href: "/unit-head/correspondence/reports", icon: FileBarChart, requiredFeature: "canViewCorrespondenceReports" },
+      {
+        label: "مکاتبه جدید",
+        href: "/unit-head/correspondence/new",
+        icon: PlusCircle,
+        allowedRoles: ["Manager", "Admin", "UnitHead"],
+      },
+    ],
+  },
+  {
     label: "انبارداری",
     items: [
       { label: "رسید کالا", href: "/unit-head/goods-receipt", icon: ClipboardList },
@@ -270,6 +317,21 @@ const requestsSections: NavSection[] = [
     items: [
       { label: "درخواست‌های من", href: "/requests/my-requests", icon: ShoppingCart },
       { label: "ثبت درخواست جدید", href: "/requests/new", icon: PlusCircle },
+    ],
+  },
+  {
+    label: "مکاتبات",
+    items: [
+      { label: "صندوق ورودی", href: "/requests/correspondence", icon: Mail },
+      { label: "صندوق خروجی", href: "/requests/correspondence/outbox", icon: Send },
+      { label: "پیش‌نویس‌ها", href: "/requests/correspondence/drafts", icon: FileEdit },
+      { label: "وظایف من", href: "/requests/correspondence/tasks", icon: ClipboardList },
+      {
+        label: "مکاتبه جدید",
+        href: "/requests/correspondence/new",
+        icon: PlusCircle,
+        allowedRoles: ["Manager", "Admin", "UnitHead"],
+      },
     ],
   },
   {

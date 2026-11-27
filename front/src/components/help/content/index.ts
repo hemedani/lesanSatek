@@ -12,9 +12,10 @@ import { unitheadTopics } from "@/components/help/content/unithead"
 import { storeheadTopics } from "@/components/help/content/storehead"
 import { requestsTopics } from "@/components/help/content/requests"
 import { adminExtraTopics } from "@/components/help/content/admin-extra"
+import { correspondenceTopics } from "@/components/help/content/correspondence"
 
 const topics: Record<string, HelpTopic> = {}
-for (const topic of [...docTopics, ...adminTopics, ...processTopics, ...wareTopics, ...inventoryTopics, ...financeTopics, ...geoTopics, ...orgheadTopics, ...unitheadTopics, ...storeheadTopics, ...requestsTopics, ...adminExtraTopics]) {
+for (const topic of [...docTopics, ...adminTopics, ...processTopics, ...wareTopics, ...inventoryTopics, ...financeTopics, ...geoTopics, ...orgheadTopics, ...unitheadTopics, ...storeheadTopics, ...requestsTopics, ...adminExtraTopics, ...correspondenceTopics]) {
   topics[topic.id] = topic
 }
 
