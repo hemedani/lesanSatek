@@ -6656,7 +6656,6 @@ export const markAllNotificationsRead = async (
 
   let updated = 0;
   const now = new Date();
-
   for (const row of rows) {
     const objectId = toObjectId(row._id);
     if (!objectId) continue;
@@ -6666,6 +6665,9 @@ export const markAllNotificationsRead = async (
       update: {
         $set: { readAt: now, status: "read", updatedAt: now },
       },
+      // Only the id is needed; the row was already read above. Passing a
+      // projection also keeps the call cheap on a model with five relations.
+      projection: { _id: 1 },
     });
 
     if (result) updated += 1;

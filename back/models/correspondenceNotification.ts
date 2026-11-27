@@ -13,6 +13,7 @@
  */
 import { coreApp } from "../mod.ts";
 import {
+  any,
   coerce,
   date,
   defaulted,
@@ -54,7 +55,11 @@ export const correspondenceNotification_pure = {
   ),
   title: string(),
   body: string(),
-  payload: optional(object({})),
+  // An open JSON bag. `object({})` declares a struct with *no* fields, so
+  // Lesan builds the pure projection as `payload: {}`, which MongoDB rejects
+  // («An empty sub-projection is not a valid value») on every
+  // `findOneAndUpdate`. It also blocks `get: { payload: 1 }`.
+  payload: optional(any()),
   dedupeKey: optional(string()),
   readAt: optional(coerce(date(), string(), (value) => new Date(value))),
   sentAt: optional(coerce(date(), string(), (value) => new Date(value))),

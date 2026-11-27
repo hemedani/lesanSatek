@@ -11,6 +11,7 @@
  */
 import { coreApp } from "../mod.ts";
 import {
+  any,
   array,
   boolean,
   coerce,
@@ -73,7 +74,11 @@ export const correspondenceRule_pure = {
         string(),
         (value) => value as typeof rule_action_type_array[number],
       ),
-      params: optional(object({})),
+      // An open JSON bag. `object({})` declares a struct with *no* fields, so
+      // Lesan builds the pure projection as `params: {}`, which MongoDB rejects
+      // («An empty sub-projection is not a valid value») on every
+      // `findOneAndUpdate`. It also blocks `get: { params: 1 }`.
+      params: optional(any()),
     })),
     [],
   ),

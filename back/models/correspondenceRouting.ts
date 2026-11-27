@@ -14,6 +14,7 @@
  */
 import { coreApp } from "../mod.ts";
 import {
+  any,
   boolean,
   coerce,
   date,
@@ -63,7 +64,11 @@ export const correspondenceRouting_pure = {
   decidedAt: optional(coerce(date(), string(), (value) => new Date(value))),
   completedAt: optional(coerce(date(), string(), (value) => new Date(value))),
   comment: optional(string()),
-  metadata: optional(object({})),
+  // An open JSON bag. `object({})` declares a struct with *no* fields, so
+  // Lesan builds the pure projection as `metadata: {}`, which MongoDB rejects
+  // («An empty sub-projection is not a valid value») on every
+  // `findOneAndUpdate`. It also blocks `get: { metadata: 1 }`.
+  metadata: optional(any()),
   ...createUpdateAt,
 };
 

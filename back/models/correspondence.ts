@@ -18,6 +18,7 @@
  */
 import { coreApp } from "../mod.ts";
 import {
+  any,
   array,
   coerce,
   date,
@@ -183,7 +184,11 @@ export const correspondence_pure = {
         }),
       }),
       unit: optional(object({ _id: string(), name: string() })),
-      details: optional(object({})),
+      // An open JSON bag. `object({})` declares a struct with *no* fields, so
+      // Lesan builds the pure projection as `details: {}`, which MongoDB rejects
+      // («An empty sub-projection is not a valid value») on every
+      // `findOneAndUpdate`. It also blocks `get: { details: 1 }`.
+      details: optional(any()),
     })),
     [],
   ),
@@ -466,6 +471,11 @@ export const createCorrespondenceIndexes = async () => {
       keywords: "text",
     },
     {
+      // An explicit name keeps the call idempotent: MongoDB allows only one
+      // text index per collection, so a differently-named index makes every
+      // boot fail with "Index already exists with a different name" and the
+      // search silently keeps using the stale one.
+      name: "correspondence_text",
       // The model stores a human-facing `language` field (default "fa"), so the
       // text index must not treat it as MongoDB's language override.
       language_override: "searchLanguage",

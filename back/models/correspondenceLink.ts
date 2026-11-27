@@ -10,6 +10,7 @@
  */
 import { coreApp } from "../mod.ts";
 import {
+  any,
   boolean,
   coerce,
   defaulted,
@@ -42,7 +43,11 @@ export const correspondenceLink_pure = {
   ),
   autoCreated: defaulted(boolean(), false),
   note: optional(string()),
-  snapshot: optional(object({})),
+  // An open JSON bag. `object({})` declares a struct with *no* fields, so
+  // Lesan builds the pure projection as `snapshot: {}`, which MongoDB rejects
+  // («An empty sub-projection is not a valid value») on every
+  // `findOneAndUpdate`. It also blocks `get: { snapshot: 1 }`.
+  snapshot: optional(any()),
   ...createUpdateAt,
 };
 

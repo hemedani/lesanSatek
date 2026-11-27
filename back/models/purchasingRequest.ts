@@ -50,6 +50,7 @@
  */
 import { coreApp } from "../mod.ts";
 import {
+  any,
   array,
   coerce,
   date,
@@ -140,7 +141,11 @@ export const purchasingRequest_pure = {
         _id: string(),
         name: string(),
       })),
-      details: optional(object({})),
+      // An open JSON bag. `object({})` declares a struct with *no* fields, so
+      // Lesan builds the pure projection as `details: {}`, which MongoDB rejects
+      // («An empty sub-projection is not a valid value») on every
+      // `findOneAndUpdate`. It also blocks `get: { details: 1 }`.
+      details: optional(any()),
     })),
     [],
   ),
