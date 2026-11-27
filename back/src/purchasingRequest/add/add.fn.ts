@@ -159,6 +159,12 @@ export const addFn: ActFn = async (body) => {
       description,
       quantity,
       status: "Draft",
+      // Stamped explicitly: `createUpdateAt` defaults only fire for validators
+      // that spread the model's pure schema, and this act hand-writes its
+      // `set`. Without them the list cannot sort by "newest first" and the
+      // detail page renders «تاریخ ایجاد —».
+      createdAt: new Date(),
+      updatedAt: new Date(),
       history: [{
         action: "created",
         performed: {

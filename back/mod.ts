@@ -49,6 +49,7 @@ import {
   wareTypes,
 } from "@model";
 import { functionsSetup } from "./src/mod.ts";
+import { withTimestamps } from "./utils/modelTimestamps.ts";
 import { runCorrespondenceAutomation } from "./utils/correspondenceScheduler.ts";
 
 const MONGO_URI = Deno.env.get("MONGO_URI") || "mongodb://127.0.0.1:27017/";
@@ -105,6 +106,60 @@ export const correspondenceRule = correspondenceRules();
 export const correspondenceLink = correspondenceLinks();
 export const correspondenceNotification = correspondenceNotifications();
 export const correspondenceSequence = correspondenceSequences();
+
+// Every list in the app sorts by `createdAt`, but most `add` acts hand-write
+// their validator and never reach the model's `createUpdateAt` defaults. Stamp
+// at the model boundary so no write path can silently skip the timestamps.
+for (
+  const model of [
+    user,
+    file,
+    tag,
+    organization,
+    unit,
+    process,
+    processStep,
+    purchasingRequest,
+    state,
+    city,
+    manufacturer,
+    wareType,
+    wareClass,
+    wareGroup,
+    wareModel,
+    ware,
+    stuff,
+    store,
+    stepApproval,
+    tender,
+    tenderOffer,
+    inventory,
+    stockMovement,
+    goodsReceipt,
+    paymentOrder,
+    fiscalYear,
+    budgetLine,
+    budgetAllocation,
+    budgetEncumbrance,
+    consumption,
+    account,
+    accountingPeriod,
+    costCenter,
+    journalEntry,
+    journalEntryLine,
+    correspondence,
+    correspondenceRouting,
+    correspondenceSignature,
+    correspondenceTemplate,
+    correspondenceCategory,
+    correspondenceRule,
+    correspondenceLink,
+    correspondenceNotification,
+    correspondenceSequence,
+  ]
+) {
+  withTimestamps(model);
+}
 
 export const { setAct, setService, getAtcsWithServices } = coreApp.acts;
 
