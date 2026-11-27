@@ -54,17 +54,16 @@ export const buildPendingApprovalPipeline = (
 ): Document[] => {
   const { unitIds = null, organizationId = null, search } = scope;
 
+  // `$text` is only legal in the first stage, so it rides along in the opening
+  // `$match` instead of getting a stage of its own further down.
   const pipeline: Document[] = [
     {
       $match: {
         status: { $nin: PENDING_APPROVAL_TERMINAL_STATUSES },
+        ...(search ? { $text: { $search: search } } : {}),
       },
     },
   ];
-
-  if (search) {
-    pipeline.push({ $match: { $text: { $search: search } } });
-  }
 
   if (organizationId) {
     const organizationObjId = toObjectId(organizationId);

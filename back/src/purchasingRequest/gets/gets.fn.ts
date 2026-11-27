@@ -144,7 +144,14 @@ export const getsFn: ActFn = async (body) => {
 
   const sortField = sortBy === "relevance" ? "textScore" : (sortBy || "_id");
   const sortDirection = sortOrder === "asc" ? 1 : -1;
-  pipeline.push({ $sort: { [sortField]: sortDirection } });
+  // `_id` breaks ties. It matters because requests created before timestamps
+  // were stamped have no `createdAt` at all, and MongoDB sorts every missing
+  // value as null — so "newest first" degenerated into an arbitrary order and a
+  // freshly created draft could land on page 2. ObjectIds are monotonic, so the
+  // tiebreaker restores chronological order for those rows too.
+  pipeline.push({
+    $sort: { [sortField]: sortDirection, _id: sortDirection },
+  });
 
   const calculatedSkip = skip ?? (limit || 50) * ((page || 1) - 1);
   pipeline.push({ $skip: calculatedSkip });
