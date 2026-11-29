@@ -3,7 +3,7 @@ import { wareClass } from "../../../mod.ts";
 
 export const updateRelationsFn: ActFn = async (body) => {
 	const {
-		set: { _id, ...relations },
+		set: { _id, activeRoleId: _activeRoleId, ...relations },
 		get,
 	} = body.details;
 

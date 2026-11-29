@@ -11,7 +11,7 @@ export const updateRelationsFn: ActFn = async (body) => {
     await financeTargetOfBudgetLine(body.details.set._id),
   );
   const {
-    set: { _id, ...relations },
+    set: { _id, activeRoleId: _activeRoleId, ...relations },
     get,
   } = body.details;
 

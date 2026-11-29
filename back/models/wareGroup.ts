@@ -67,6 +67,8 @@ export const wareGroup_relations = {
     relatedRelations: {
       wareGroups: {
         type: "multiple" as RelationDataType,
+        limit: 50,
+        sort: { field: "_id", order: "desc" as RelationSortOrderType },
       },
     },
   },

@@ -10,7 +10,7 @@ export const updateRelationsFn: ActFn = async (body) => {
     await financeTargetOfFiscalYear(body.details.set._id),
   );
   const {
-    set: { _id, ...relations },
+    set: { _id, activeRoleId: _activeRoleId, ...relations },
     get,
   } = body.details;
 
