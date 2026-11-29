@@ -21,6 +21,19 @@ import { defineConfig, devices } from "@playwright/test"
  * `pnpm test:e2e` still works. Force either one with
  *   PLAYWRIGHT_CHANNEL=chrome pnpm test:e2e    # system Chrome
  *   PLAYWRIGHT_CHANNEL=chromium pnpm test:e2e  # bundled build
+ *
+ * Why not a lighter engine (Lightpanda, Obscura)? Both are headless-only and
+ * cannot open a window, and this suite asserts things only a real renderer can
+ * answer: `toBeVisible()` on CSS layout, base-ui popovers positioned from
+ * measured geometry, recharts SVGs that size themselves, and Persian RTL text.
+ * Lightpanda ships no rendering engine at all ("text-only" PNG/PDF dumps), so
+ * those assertions would lose their meaning. They are built for scraping and
+ * agents, not for watching a UI run.
+ *
+ * Watching a run:
+ *   pnpm test:e2e:headed            # real window, one worker
+ *   E2E_SLOWMO=250 pnpm test:e2e:headed
+ *   pnpm test:e2e:ui                # time-travel UI, best for debugging
  */
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3000"
@@ -121,6 +134,16 @@ export default defineConfig({
     screenshot: "only-on-failure",
     /* Video needs the ffmpeg binary — opt in with E2E_VIDEO=1. */
     video: process.env.E2E_VIDEO === "1" ? "retain-on-failure" : "off",
+    /*
+     * Watching a run: `pnpm test:e2e:headed` (or E2E_HEADED=1) opens a real
+     * window; E2E_SLOWMO=250 pauses 250 ms between actions so the flow is
+     * followable. Both need a browser that actually paints — see the note on
+     * browser choice at the top of this file.
+     */
+    headless: process.env.E2E_HEADED !== "1",
+    ...(Number(process.env.E2E_SLOWMO ?? 0) > 0
+      ? { launchOptions: { slowMo: Number(process.env.E2E_SLOWMO) } }
+      : {}),
   },
 
   projects: [

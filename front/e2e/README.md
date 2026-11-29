@@ -38,6 +38,25 @@ npx playwright test --grep "pending approvals"
 npx playwright test --project=chromium --workers=4
 ```
 
+### Watching a run
+
+```bash
+pnpm test:e2e:headed                  # real browser windows
+E2E_SLOWMO=250 pnpm test:e2e:headed   # 250 ms between actions
+pnpm test:e2e:ui                      # time-travel UI: step, rewind, inspect DOM
+```
+
+`E2E_HEADED=1` does the same as `--headed` for scripts. Keep `E2E_WORKERS=1`
+(the default) — several windows at once are hard to follow and the specs share
+one MongoDB.
+
+`test:e2e:ui` is usually the better debugging tool: it keeps a DOM snapshot and
+network log per step, so you can scrub back to the exact moment an assertion
+failed instead of re-running the spec.
+
+`E2E_VIDEO=1` records failures, but it needs Playwright's bundled ffmpeg — run
+`pnpm test:e2e:install` first, or it fails to start.
+
 ### Browsers
 
 `pnpm test:e2e:install` downloads the bundled Chromium. The config picks a
@@ -51,6 +70,28 @@ So `pnpm test:e2e` works on a fresh checkout that has Chrome even when the
 download is blocked (a sandbox that cannot write to `~/Library/Caches`, for
 instance). If neither browser is present, Playwright raises its own
 «please run `playwright install`» error.
+
+**Why not Lightpanda or Obscura?** Both are headless-only engines built for
+scraping and AI agents — neither can open a window, so neither can satisfy the
+"watch it happen" goal. They are also too incomplete for this suite:
+
+| | Lightpanda | Obscura |
+|---|---|---|
+| Visible window | none ("no graphical rendering engine") | none (HTTP `live-view` tab only) |
+| CSS layout / paint | **absent** — PNG/PDF dumps are text-only | present, self-described as evolving |
+| Playwright | via CDP, implied only | via `connectOverCDP`, "actively improved" |
+
+`toBeVisible()`, popover placement measured from real geometry, and recharts
+SVGs that size themselves all need a renderer that computes layout. Under
+Lightpanda those assertions degrade into DOM-presence checks; under Obscura they
+would test a different engine than users run. They also cannot be plugged into
+the config's `use.storageState` auth model — `connectOverCDP` needs a custom
+`browser` fixture, which loses per-test isolated contexts.
+
+If you still want to experiment, start one of them (`obscura serve --port 9222`)
+and swap the `browser` fixture for
+`chromium.connectOverCDP("ws://127.0.0.1:9222")` in a throwaway spec — but keep
+the Chromium project as the source of truth.
 
 ### Mutating tests
 
