@@ -280,7 +280,13 @@ All Lesan actions return `{ success: boolean, body: any }`.
 
 ## Important Models
 
-`user`, `organization`, `unit`, `store`, `stuff`, `ware`, `wareType`, `wareClass`, `wareGroup`, `wareModel`, `manufacturer`, `tag`, `state`, `city`, `process`, `processStep`, `stepApproval`, `purchasingRequest`, `tender`, `tenderOffer`, `budgetLine`, `budgetAllocation`, `budgetEncumbrance`, `fiscalYear`, `goodsReceipt`, `paymentOrder`, `stockMovement`, `inventory`, `consumption` (model key is `consumption`), `file`.
+Organizational: `user`, `organization`, `unit`, `file`, `tag`.
+Warehouse: `state`, `city`, `manufacturer`, `wareType`, `wareClass`, `wareGroup`, `wareModel`, `ware`, `stuff`, `store`, `inventory`, `stockMovement`, `consumption`.
+Procurement: `process`, `processStep`, `stepApproval`, `purchasingRequest`, `tender`, `tenderOffer`.
+Budget & accounting: `fiscalYear`, `budgetLine`, `budgetAllocation`, `budgetEncumbrance`, `goodsReceipt`, `paymentOrder`, `account`, `accountingPeriod`, `costCenter`, `journalEntry`, `journalEntryLine`.
+Correspondence: `correspondence`, `correspondenceRouting`, `correspondenceSignature`, `correspondenceTemplate`, `correspondenceCategory`, `correspondenceRule`, `correspondenceLink`, `correspondenceNotification`.
+
+Server Actions exist for all 43 models under `src/app/actions/<model>/`. The backend registers **328 acts**; the full per-model act list is in `backDocs/workflow/workflow_instructions.md` §6.
 
 There is **no** `department` and **no** `purchaseOrderItem` model (PurchaseOrderItem was eliminated).
 
@@ -312,7 +318,7 @@ Source of truth: `backDocs/` at the frontend repo root. Read the relevant doc be
 | # | Doc | Summary |
 |---|---|---|
 | 01 | ADMIN_UI_TODO | AuthKit "Midnight Blueprint" admin redesign; base on `.agents/THEME/DESIGN.md`. |
-| 02 | workflow_instructions | Dev/test guide: backend `deno task bc-dev` (1370), frontend `pnpm dev` (3000), 126-record e2e seed in `back/http/e2e.json`. |
+| 02 | workflow_instructions | Dev/test guide: backend `deno task bc-dev` (1370), frontend `pnpm dev` (3000). Full-coverage seed in `back/http/e2e.json` — **870 entries, 328/328 backend acts, 788 pass + 82 expected failures**. Complete account/role/password/feature reference, Lesan `expectedFailure` contract, coverage matrix, negative-test catalogue and backend findings. Persian twin: `workflow_instructions.fa.md`. |
 | 03 | new_backend_changes | `gets` pagination defaults (`limit=50`, `page=1`); dot-notation relation filters; 30 affected models. |
 | 04 | update_process | Auto process resolution `resolveProcessForPR()`; scope priority `unit → ware → wareModel → wareGroup → wareClass → wareType → org-wide`. |
 | 05 | submit_new_pr | `purchasingRequest.submit`; allowed roles; required/optional fields; auto BudgetEncumbrance. |

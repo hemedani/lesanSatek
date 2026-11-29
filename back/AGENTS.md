@@ -16,7 +16,7 @@ LesanSatek backend is a Deno + Lesan application for an organizational process m
 ### Core Technologies
 
 - **Backend Runtime**: Deno
-- **Framework**: Lesan (v0.2.3)
+- **Framework**: Lesan (`jsr:@hemedani/lesan@^0.2.3`, currently resolving to **0.2.4**)
 - **Database**: MongoDB
 - **Authentication**: djwt library
 - **Containerization**: Docker
@@ -66,13 +66,22 @@ The backend defines models across five domains: Organizational, Procurement/Purc
 - **StockMovement** - Audit trail for every inventory change (wareModelId, wareModelName, quantity, balanceBefore, balanceAfter, reason: goods_receipt|goods_issue|transfer_in|transfer_out|consumption|adjustment|return|write_off, referenceType?, referenceId?). Relations: unit, createdBy. Read-only; created by system actions.
 - **Consumption** - Goods usage tracking (wareModelId, wareModelName, wareId?, wareName?, quantity, consumedAt, reason?, consumedFor?, notes?). Custom action: add triggers inventoryManager.removeStock. Relations: unit, consumedBy, inventory.
 
-#### Budget & Finance Domain
+#### Budget, Finance & Accounting Domain
 - **FiscalYear** - Annual budget period (name, startDate, endDate, isActive, status: open|closed). Custom action: close.
-- **BudgetLine** - Spending category (code, title, description, totalAllocated, totalEncumbered, totalSpent, remainingBudget). Relations: fiscalYear, organization, unit?, wareType?.
+- **BudgetLine** - Spending category (code, title, description, totalAllocated, totalEncumbered, totalSpent, remainingBudget, deductDirect). Relations: fiscalYear, organization, unit?, wareType?.
 - **BudgetAllocation** - Funds assigned to a budget line (amount, description, allocatedAt). Custom action: add increments budgetLine.totalAllocated. Relations: budgetLine, allocatedBy.
 - **BudgetEncumbrance** - Commitment tracking (amount, status: reserved|spent|released, referenceType, referenceId, description). Custom actions: add (reserves), release, convertToSpend. Relations: budgetLine, createdBy.
 - **GoodsReceipt** - Incoming goods document (receiptNumber, description, receivedAt, status: pending|completed|partially_rejected, items: embedded array of {purchaseOrderItemId, wareModelId, quantityReceived/Accepted/Rejected, batchNo?, expirationDate?}). Custom action: add triggers inventory, PO status update, auto-payment, budget conversion. Relations: purchasingRequest, receivedBy, receivingUnit.
 - **PaymentOrder** - Payment authorization (title, amount, description, status: draft|sent_to_finance|paid|cancelled, paidAt). Custom action: markPaid converts encumbrances to spent. Relations: purchasingRequest, issuedBy, approvedBy?, payTo (store), financialUnit.
+- **Account** - Chart-of-accounts node (code, name, enName, accountType: asset|liability|equity|revenue|expense, normalBalance: debit|credit, systemKey: inventory|accountsPayable|cash|bank|cogs|operatingExpense|inventoryAdjustment|grni|accountsReceivable|revenue|equity|retainedEarnings, level, isPostable, isActive, isSystem). Custom action: seedDefaultChartOfAccounts. Relations: organization, parentAccount/subAccounts.
+- **AccountingPeriod** - Posting window (code, name, startDate, endDate, status: open|closed|locked). Custom action: closePeriod refuses posting into closed periods. Removing a closed or locked period is refused. Periods within an organization may not overlap. Relations: organization, fiscalYear.
+- **CostCenter** - Responsibility unit (code, name, description, type: cost|profit, isActive). A cost center that already has journal entries cannot be deleted. Relations: organization, unit, responsibleUser.
+- **JournalEntry** - Double-entry header (entryNumber, entryDate, description, reference, sourceType, status, totalDebit, totalCredit, idempotencyKey). Custom actions: postManual (balanced debit/credit lines, refuses closed periods and unbalanced entries), getTrialBalance, getIncomeStatement, getGeneralLedger. Automatic entries are posted by goods receipts, consumption and payments and are idempotent per source. Read-only: no add/update/remove. Relations: organization, period, createdBy.
+- **JournalEntryLine** - One side of an entry (lineNumber, description, debit, credit). Read-only (count, get, gets). Relations: journalEntry, account, costCenter, unit, store, period.
+
+**Accounting acts:** `account`: add, get, gets, count, update, remove, seedDefaultChartOfAccounts · `accountingPeriod`: add, get, gets, count, update, remove, closePeriod · `costCenter`: add, get, gets, count, update, remove · `journalEntry`: get, gets, count, postManual, getTrialBalance, getIncomeStatement, getGeneralLedger · `journalEntryLine`: get, gets, count.
+
+Unit features `canManageAccounting`, `canViewAccounting`, `canCloseAccountingPeriod` and `canPostManualJournalEntry` gate the accounting acts for non-Manager/Admin roles.
 
 #### Correspondence Domain
 
@@ -330,19 +339,31 @@ lesanSatek/back/
 │   ├── process/            # Process actions (+ activateProcess, duplicateProcess)
 │   ├── processStep/        # ProcessStep actions
 │   ├── stepApproval/       # StepApproval actions (+ submitDecision)
-│   ├── purchasingRequest/  # PurchasingRequest actions (+ submit, warehouseCheck, getHistory, assignStore, checkStoreAvailability)
-│   ├── purchaseOrderItem/  # PurchaseOrderItem CRUD (NEW)
-│   ├── tender/             # Tender CRUD + close + award (NEW)
-│   ├── tenderOffer/        # TenderOffer submit + get (NEW)
-│   ├── inventory/          # Inventory CRUD + adjust + transfer (NEW)
-│   ├── stockMovement/      # StockMovement read-only (NEW)
-│   ├── goodsReceipt/       # GoodsReceipt CRUD (NEW)
-│   ├── paymentOrder/       # PaymentOrder CRUD + markPaid (NEW)
-│   ├── fiscalYear/         # FiscalYear CRUD + close (NEW)
-│   ├── budgetLine/         # BudgetLine CRUD + reports (NEW)
-│   ├── budgetAllocation/   # BudgetAllocation add + get (NEW)
-│   ├── budgetEncumbrance/  # BudgetEncumbrance add + release + convert (NEW)
-│   ├── consumption/  # Consumption CRUD (NEW)
+│   ├── purchasingRequest/  # PurchasingRequest actions (+ submit, warehouseCheck, getHistory, addStuff, removeFromPurchase, selectTenderOffer, removeTenderSelection, updateStuffStatus, finalize, getPendingByUnit, checkStoreAvailability)
+│   ├── tender/             # Tender CRUD + close + award
+│   ├── tenderOffer/        # TenderOffer submit + read set
+│   ├── inventory/          # Inventory CRUD + adjust + transfer + getWarehouseInventory
+│   ├── stockMovement/      # StockMovement read-only (+ remove)
+│   ├── goodsReceipt/       # GoodsReceipt CRUD
+│   ├── paymentOrder/       # PaymentOrder CRUD + markPaid
+│   ├── fiscalYear/         # FiscalYear CRUD + close
+│   ├── budgetLine/         # BudgetLine CRUD + getBudgetReport + getYearEndReport + deductDirect
+│   ├── budgetAllocation/   # BudgetAllocation add + get + gets + remove
+│   ├── budgetEncumbrance/  # BudgetEncumbrance add + release + convertToSpend
+│   ├── consumption/        # Consumption CRUD (add triggers removeStock)
+│   ├── account/            # Chart of accounts + seedDefaultChartOfAccounts
+│   ├── accountingPeriod/   # Periods + closePeriod
+│   ├── costCenter/         # Cost centers
+│   ├── journalEntry/       # postManual + getTrialBalance / getIncomeStatement / getGeneralLedger
+│   ├── journalEntryLine/   # read-only journal lines
+│   ├── correspondence/            # 29 acts: lifecycle, routing, inbox/outbox, stats, automation
+│   ├── correspondenceRouting/     # routings + decide/complete/getMyTasks
+│   ├── correspondenceSignature/   # signatures + sign/reject
+│   ├── correspondenceTemplate/    # templates + renderPreview/duplicate/activate
+│   ├── correspondenceCategory/    # category tree
+│   ├── correspondenceRule/        # automation rules + test/activate
+│   ├── correspondenceLink/        # entity links
+│   ├── correspondenceNotification/# inbox notifications + dispatch/read
 │   ├── state/              # State actions
 │   ├── city/               # City actions
 │   ├── manufacturer/       # Manufacturer actions
@@ -357,14 +378,66 @@ lesanSatek/back/
 └── utils/                  # Utility functions (context, grantAccess, activeRole, setToken, setUser, stepEvaluator, checkFeature, checkWareModelAccess, inventoryManager, etc.)
 ```
 
-## E2E Testing with JSON Files
+## E2E Testing
 
-The `http/e2e.json` and `http/e2e-with-remove.json` files are E2E test suites that get run **manually** via the Lesan playground (`/playground`) — there is no local runner script. To test: start the dev server (`deno task bc-dev`), open `/playground` in a browser, paste the JSON contents into the collection runner or execute entries one by one.
+### Coverage
 
-**When you encounter failures:**
-- Do NOT try to run the JSON files locally — there is no runner in the repo
-- The user will run the file manually and report any failures back
-- Fix the issues reported by the user (field name mismatches, missing captures, wrong action names, missing `get` fields, etc.) and update the JSON file accordingly
+`http/e2e.json` is the full-coverage suite: **870 entries exercising 328 / 328 registered
+acts across 43 models** (788 pass, 82 intentional failures, 0 problems on a fresh DB).
+
+### The file is generated — do not hand-edit it
+
+`ignore-scripts/_build_e2e.py` is the source of truth:
+
+```bash
+python3 ignore-scripts/_build_e2e.py     # rewrites back/http/e2e.json
+```
+
+Add or change entries **in the generator**, then regenerate. Coverage lives in
+`coverage_seed / coverage_reads / coverage_updates / coverage_flows / coverage_users /
+coverage_correspondence / coverage_deletion_chain / coverage_negative / coverage_teardown`,
+all invoked from `full_coverage()` after the Alpha/Beta business flows and the isolation
+matrix. The `cov-*` sandbox organization is created, exercised and then fully deleted, so
+the documented Alpha/Beta end state is preserved.
+
+### Running it
+
+Start a throwaway instance (never the developer's own database — `user.tempUser` requires
+an empty `user` collection):
+
+```bash
+cd back
+MONGO_DB=lesanSatek_e2e APP_PORT=1370 ENV=development deno run --allow-all mod.ts
+```
+
+- **Playground**: `http://localhost:1370/playground` → E2E tab → import `e2e.json` → Run.
+- **Local runner**: `python3 ignore-scripts/_run_e2e.py --file back/http/e2e.json
+  --base-url http://127.0.0.1:1370 --continue` — it mirrors the playground semantics.
+
+Because the suite is stateful and ordered, a repeat run needs a fresh `MONGO_DB`. Note that
+indexes (including the `$text` indexes that `search` filters require) are created at server
+boot, so **drop the database before starting the server**, not after.
+
+### Expected failures (Lesan ≥ 0.2.4)
+
+Any entry may carry `"expectedFailure": { "message": "<substring>" }`. The playground
+runner marks the entry **passed** only when the response has `success: false` **and**
+`body.message` contains that substring; an empty `message` accepts any failure. A success,
+or a different error message, is reported as a real failure. The local runner applies the
+same rule. Prefixes `iso-`, `authz-`, `neg-` and `cov-neg-` are the intentional-failure
+blocks.
+
+### When a run fails
+
+Fix the generator (payload shape, projection, capture path, actor role) and regenerate.
+Do not patch `e2e.json` directly, and do not weaken an assertion to make it pass — if the
+behaviour itself is wrong, record it as a backend finding.
+
+### Other files
+
+`http/e2e-with-remove.json` (older single-org suite), `http/accounting-e2e.json`,
+`http/Configdata.json` and `http/_tests__/*.json` (per-domain hand-written samples) are
+kept for reference but are superseded by `e2e.json`.
 
 ## Building and Running
 
@@ -384,8 +457,10 @@ docker build --target production -t lesansatek-backend:production .
 ## Environment Configuration
 
 - `MONGO_URI`: MongoDB connection string (defaults to "mongodb://127.0.0.1:27017/")
-- `ENV`: Environment mode (development/production)
-- `APP_PORT`: Application port (defaults to 1405)
+- `MONGO_DB`: database name (defaults to "lesanSatek")
+- `ENV`: Environment mode (development/production) — the playground is served only in `development`
+- `APP_PORT`: Application port (defaults to **1370** in `mod.ts`; `.env.backend` overrides it to 1405)
+- `TOKEN_KEY`: JWT signing key
 
 ## API Documentation
 
@@ -404,6 +479,45 @@ The backend provides an API playground accessible at `/playground` when running 
 - Product hierarchy is denormalized in Ware and Stuff for query efficiency
 - Unit.organization is denormalized (set on all units, not just top-level) for query efficiency
 - Prefer deleting redundant models rather than maintaining them (Employee → merged into User, Department → deleted entirely)
+
+### Mandatory Conventions (enforced by the E2E suite)
+
+1. **Strip `activeRoleId` before treating remaining `set` keys as data.** Every act body
+   carries a mandatory `activeRoleId` (from `activeRoleMixin`). Handlers that build a
+   relation map generically — `set: { _id, ...relations }` then
+   `Object.entries(relations)` — MUST destructure `activeRoleId` out first:
+   ```ts
+   const { set: { _id, activeRoleId: _activeRoleId, ...relations }, get } = body.details;
+   ```
+   Five `updateRelations` handlers (budgetLine, fiscalYear, stuff, wareClass, wareModel)
+   shipped without this and were therefore completely unusable; the E2E suite now covers
+   every `updateRelations` act so the pattern cannot regress.
+2. **Every `type: "multiple"` reverse relation needs `limit` and `sort`.** Lesan's
+   `findOneAndUpdate` reads `actualRelatedRel.sort.field` for each `multiple` reverse
+   relation with no guard, so an omitted `sort` makes *every* update on the owning model
+   crash with `Cannot read properties of undefined (reading 'field')`. Use the house style:
+   `limit: 50, sort: { field: "_id", order: "desc" as RelationSortOrderType }`.
+3. **`count` acts project `{ qty: 1 }`** everywhere except the accounting models
+   (account, accountingPeriod, costCenter, journalEntry, journalEntryLine), which use
+   `{ count: 1 }`. `consumption.count` takes `{}`. All eight correspondence `count` acts —
+   and `correspondence.bulkAction / classify / getLinkedContext / getStats / runAutomation /
+   suggestRouting`, `correspondenceRouting.getMyTasks`, `correspondenceTemplate.renderPreview`
+   — declare **no** `get` key at all, so the request body must omit it entirely.
+4. **`remove` acts project `{ success: 1 }`.**
+5. **Report/custom-named acts with `get: object({})` must receive `{}`**
+   (budgetLine.getBudgetReport, budgetLine.getYearEndReport, journalEntry.getTrialBalance /
+   getIncomeStatement / getGeneralLedger, unit.getOrgChart, purchasingRequest.getHistory,
+   user.dashboardStatistic).
+6. **Optional date fields do not accept ISO strings.** `optional(coerce(date(), string(), …))`
+   does not inherit the coercer in superstruct, so an ISO string is rejected; only the
+   non-optional `coerce(date(), string(), …)` declarations accept strings. Omit optional
+   date fields from JSON payloads rather than sending a string.
+7. **`inventory.adjust` is an absolute set, not a delta**, and writes no `StockMovement`.
+   Only `addStock` / `removeStock` paths (goods receipt, transfer, consumption) produce
+   audit rows.
+8. **`correspondenceRule.add` declares `actions[].params` as `object({})`**, which
+   superstruct rejects any non-empty key against. Rule actions therefore cannot carry
+   parameters until that validator is widened.
 
 ## Lesan Framework Patterns
 
@@ -702,10 +816,28 @@ Unit types include `Finance` (used by finance/warehouse operations). Unit featur
 
 ### Remove Endpoints
 
-11 models have remove endpoints (all guarded to Manager/Admin):
-- BudgetAllocation, BudgetEncumbrance, BudgetLine, Consumption, File, FiscalYear, GoodsReceipt, PaymentOrder, StepApproval, StockMovement, TenderOffer
+**39 models** expose a remove endpoint (`user` names it `removeUser`):
+Account, AccountingPeriod, BudgetAllocation, BudgetEncumbrance, BudgetLine, City,
+Consumption, Correspondence, CorrespondenceCategory, CorrespondenceLink,
+CorrespondenceRouting, CorrespondenceRule, CorrespondenceTemplate, CostCenter, File,
+FiscalYear, GoodsReceipt, Inventory, Manufacturer, Organization, PaymentOrder, Process,
+ProcessStep, PurchasingRequest, State, StepApproval, StockMovement, Store, Stuff, Tag,
+Tender, TenderOffer, Unit, User, Ware, WareClass, WareGroup, WareModel, WareType.
 
-Each accepts `{ _id, activeRoleId, hardCascade?: boolean }` and follows the standard `deleteOne` pattern.
+Each accepts `{ _id, activeRoleId, hardCascade?: boolean }` and follows the standard
+`deleteOne` pattern. Every one projects `{"success": 1}` — **not** `{"_id": 1}`.
+
+Domain guards that override the generic pattern:
+
+- `correspondence.remove` — only `Draft` documents. Registered correspondence is an audit
+  trail and can only be dropped through a cascading delete of its organization.
+- `accountingPeriod.remove` — `closed` and `locked` periods cannot be deleted.
+- `costCenter.remove` — refused once the center has journal entries.
+- `budgetEncumbrance.remove` / `release` / `convertToSpend` — go through
+  `checkFinanceUnitAccess`, so a Finance unit must exist in the actor's scope.
+
+`hardCascade` default behaviour (children first, parents blocked) is unchanged — see
+"`hardCascade` in Lesan `deleteOne`" above.
 
 ## Complete Relation Maps
 
