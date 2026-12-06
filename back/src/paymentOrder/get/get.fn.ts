@@ -24,7 +24,7 @@ export const getFn: ActFn = async (body) => {
   const founded = await paymentOrder.findOne({
     filters: { _id: orderId },
     projection: {
-      purchasingRequest: { organization: { _id: 1 } },
+      purchasingRequest: { _id: 1, organization: { _id: 1 } },
       financialUnit: { _id: 1 },
     },
   }) as Document | null;

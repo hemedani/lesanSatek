@@ -26,7 +26,7 @@ export const getsFn: ActFn = async (body) => {
     activeRole,
     user,
   );
-  const readMatch = paymentOrderReadMatch(
+  const readMatch = await paymentOrderReadMatch(
     activeRole,
     user,
     financeOrganizationId,

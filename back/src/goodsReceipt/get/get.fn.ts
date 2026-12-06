@@ -23,7 +23,7 @@ export const getFn: ActFn = async (body) => {
   const receiptId = new ObjectId(_id as string);
   const founded = await goodsReceipt.findOne({
     filters: { _id: receiptId },
-    projection: { purchasingRequest: { organization: { _id: 1 } } },
+    projection: { purchasingRequest: { _id: 1, organization: { _id: 1 } } },
   }) as Document | null;
 
   if (!founded) {
@@ -31,7 +31,12 @@ export const getFn: ActFn = async (body) => {
       throwError("You cant do this");
     }
   } else {
-    assertCanReadGoodsReceipt(activeRole, user, founded, financeOrganizationId);
+    await assertCanReadGoodsReceipt(
+      activeRole,
+      user,
+      founded,
+      financeOrganizationId,
+    );
   }
 
   return await goodsReceipt

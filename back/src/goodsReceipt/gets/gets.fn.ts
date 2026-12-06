@@ -26,7 +26,7 @@ export const getsFn: ActFn = async (body) => {
     activeRole,
     user,
   );
-  const readMatch = goodsReceiptReadMatch(
+  const readMatch = await goodsReceiptReadMatch(
     activeRole,
     user,
     financeOrganizationId,
@@ -37,8 +37,12 @@ export const getsFn: ActFn = async (body) => {
   readMatch && pipeline.push({ $match: readMatch });
 
   const match: Document = {};
-  purchasingRequestId && (match["purchasingRequest._id"] = new ObjectId(purchasingRequestId as string));
-  receivingUnitId && (match["receivingUnit._id"] = new ObjectId(receivingUnitId as string));
+  purchasingRequestId &&
+    (match["purchasingRequest._id"] = new ObjectId(
+      purchasingRequestId as string,
+    ));
+  receivingUnitId &&
+    (match["receivingUnit._id"] = new ObjectId(receivingUnitId as string));
   status && (match.status = status);
   if (Object.keys(match).length > 0) {
     pipeline.push({ $match: match });

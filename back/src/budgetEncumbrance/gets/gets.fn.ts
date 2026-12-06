@@ -24,7 +24,7 @@ export const getsFn: ActFn = async (body) => {
     activeRole,
     user,
   );
-  const readMatch = budgetEncumbranceReadMatch(
+  const readMatch = await budgetEncumbranceReadMatch(
     activeRole,
     user,
     financeOrganizationId,
@@ -35,7 +35,8 @@ export const getsFn: ActFn = async (body) => {
   readMatch && pipeline.push({ $match: readMatch });
 
   const match: Document = {};
-  budgetLineId && (match["budgetLine._id"] = new ObjectId(budgetLineId as string));
+  budgetLineId &&
+    (match["budgetLine._id"] = new ObjectId(budgetLineId as string));
   if (Object.keys(match).length > 0) {
     pipeline.push({ $match: match });
   }

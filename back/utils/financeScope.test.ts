@@ -12,6 +12,7 @@ import {
   budgetAllocationReadMatch,
   budgetEncumbranceReadMatch,
   budgetLineReadMatch,
+  type FinanceScopeMatchOptions,
   fiscalYearReadMatch,
   goodsReceiptReadMatch,
   isFinanceUnitHead,
@@ -23,6 +24,9 @@ const ORG_FOREIGN = "507f1f77bcf86cd799439002";
 const UNIT_FINANCE = "507f1f77bcf86cd799439011";
 const UNIT_GENERAL = "507f1f77bcf86cd799439012";
 const USER_SELF = "507f1f77bcf86cd799439017";
+const PR_ONE = "507f1f77bcf86cd799439021";
+const PR_TWO = "507f1f77bcf86cd799439022";
+const BL_ONE = "507f1f77bcf86cd799439031";
 
 const role = (overrides: Partial<ActiveRole>): ActiveRole => ({
   roleId: "role-1",
@@ -36,6 +40,17 @@ const user = (overrides: Record<string, unknown> = {}) => ({
   units: [],
   ...overrides,
 });
+
+// The nested-path matchers resolve the organisation's parent ids first, so the
+// tests inject deterministic loaders instead of touching the database.
+const matchOptions: FinanceScopeMatchOptions = {
+  loadPurchasingRequestIds: () =>
+    Promise.resolve([new ObjectId(PR_ONE), new ObjectId(PR_TWO)]),
+  loadBudgetLineIds: () => Promise.resolve([new ObjectId(BL_ONE)]),
+};
+
+const PR_IDS = [new ObjectId(PR_ONE), new ObjectId(PR_TWO)];
+const BL_IDS = [new ObjectId(BL_ONE)];
 
 const expectRejectsWith = async (
   action: Promise<unknown> | (() => unknown),
@@ -61,25 +76,47 @@ const financeUnitLoader = (unitId: string) =>
       : { type: "General", organization: { _id: ORG_OWN } },
   );
 
-Deno.test("Manager, Admin, and Ghost bypass finance read scopes", () => {
+Deno.test("Manager, Admin, and Ghost bypass finance read scopes", async () => {
   const normalUser = user();
   const ghost = user({ isGhost: true });
 
   for (const name of ["Manager", "Admin"] as const) {
     const activeRole = role({ name });
-    assertEquals(paymentOrderReadMatch(activeRole, normalUser, null), null);
+    assertEquals(
+      await paymentOrderReadMatch(activeRole, normalUser, null, matchOptions),
+      null,
+    );
     assertEquals(budgetLineReadMatch(activeRole, normalUser, null), null);
     assertEquals(fiscalYearReadMatch(activeRole, normalUser, null), null);
     assertEquals(
-      budgetEncumbranceReadMatch(activeRole, normalUser, null),
+      await budgetEncumbranceReadMatch(
+        activeRole,
+        normalUser,
+        null,
+        matchOptions,
+      ),
       null,
     );
-    assertEquals(budgetAllocationReadMatch(activeRole, normalUser, null), null);
-    assertEquals(goodsReceiptReadMatch(activeRole, normalUser, null), null);
+    assertEquals(
+      await budgetAllocationReadMatch(
+        activeRole,
+        normalUser,
+        null,
+        matchOptions,
+      ),
+      null,
+    );
+    assertEquals(
+      await goodsReceiptReadMatch(activeRole, normalUser, null, matchOptions),
+      null,
+    );
   }
 
   const ordinary = role({ name: "Ordinary" });
-  assertEquals(paymentOrderReadMatch(ordinary, ghost, null), null);
+  assertEquals(
+    await paymentOrderReadMatch(ordinary, ghost, null, matchOptions),
+    null,
+  );
   assertEquals(budgetLineReadMatch(ordinary, ghost, null), null);
 });
 
@@ -102,9 +139,27 @@ Deno.test("OrgHead matches finance documents in its organization", async () => {
     "organization._id": { $in: [new ObjectId(ORG_OWN)] },
   };
 
-  assertEquals(paymentOrderReadMatch(activeRole, normalUser, organizationId), {
-    "purchasingRequest.organization._id": { $in: [new ObjectId(ORG_OWN)] },
-  });
+  // PO/GR are scoped through the organisation's purchasing-request ids (the
+  // nested `purchasingRequest.organization._id` path is not embedded, so an
+  // aggregation $match on it would return nothing).
+  assertEquals(
+    await paymentOrderReadMatch(
+      activeRole,
+      normalUser,
+      organizationId,
+      matchOptions,
+    ),
+    { "purchasingRequest._id": { $in: PR_IDS } },
+  );
+  assertEquals(
+    await goodsReceiptReadMatch(
+      activeRole,
+      normalUser,
+      organizationId,
+      matchOptions,
+    ),
+    { "purchasingRequest._id": { $in: PR_IDS } },
+  );
   assertEquals(
     budgetLineReadMatch(activeRole, normalUser, organizationId),
     organizationMatch,
@@ -112,12 +167,6 @@ Deno.test("OrgHead matches finance documents in its organization", async () => {
   assertEquals(
     fiscalYearReadMatch(activeRole, normalUser, organizationId),
     organizationMatch,
-  );
-  assertEquals(
-    goodsReceiptReadMatch(activeRole, normalUser, organizationId),
-    {
-      "purchasingRequest.organization._id": { $in: [new ObjectId(ORG_OWN)] },
-    },
   );
 });
 
@@ -133,9 +182,10 @@ Deno.test("OrgHead without an organization scope fails closed", async () => {
     await activeFinanceOrganizationId(activeRole, normalUser),
     null,
   );
-  assertEquals(paymentOrderReadMatch(activeRole, normalUser, null), {
-    _id: { $in: [] },
-  });
+  assertEquals(
+    await paymentOrderReadMatch(activeRole, normalUser, null, matchOptions),
+    { _id: { $in: [] } },
+  );
 });
 
 Deno.test("Finance UnitHead reads its organization and its payment orders", async () => {
@@ -159,14 +209,15 @@ Deno.test("Finance UnitHead reads its organization and its payment orders", asyn
   assertEquals(organizationId, ORG_OWN);
 
   assertEquals(
-    paymentOrderReadMatch(activeRole, normalUser, organizationId),
+    await paymentOrderReadMatch(
+      activeRole,
+      normalUser,
+      organizationId,
+      matchOptions,
+    ),
     {
       $or: [
-        {
-          "purchasingRequest.organization._id": {
-            $in: [new ObjectId(ORG_OWN)],
-          },
-        },
+        { "purchasingRequest._id": { $in: PR_IDS } },
         { "financialUnit._id": { $in: [new ObjectId(UNIT_FINANCE)] } },
       ],
     },
@@ -176,8 +227,13 @@ Deno.test("Finance UnitHead reads its organization and its payment orders", asyn
     { "organization._id": { $in: [new ObjectId(ORG_OWN)] } },
   );
   assertEquals(
-    budgetEncumbranceReadMatch(activeRole, normalUser, organizationId),
-    { "budgetLine.organization._id": { $in: [new ObjectId(ORG_OWN)] } },
+    await budgetEncumbranceReadMatch(
+      activeRole,
+      normalUser,
+      organizationId,
+      matchOptions,
+    ),
+    { "budgetLine._id": { $in: BL_IDS } },
   );
 });
 
@@ -199,9 +255,10 @@ Deno.test("Non-finance UnitHead fails closed", async () => {
     }),
     null,
   );
-  assertEquals(paymentOrderReadMatch(activeRole, normalUser, null), {
-    _id: { $in: [] },
-  });
+  assertEquals(
+    await paymentOrderReadMatch(activeRole, normalUser, null, matchOptions),
+    { _id: { $in: [] } },
+  );
   assertEquals(
     fiscalYearReadMatch(activeRole, normalUser, null),
     { _id: { $in: [] } },
@@ -218,19 +275,21 @@ Deno.test("Employee, Ordinary, and StoreHead fail closed", async () => {
       await activeFinanceOrganizationId(activeRole, normalUser),
       null,
     );
-    assertEquals(paymentOrderReadMatch(activeRole, normalUser, null), {
-      _id: { $in: [] },
-    });
+    assertEquals(
+      await paymentOrderReadMatch(activeRole, normalUser, null, matchOptions),
+      { _id: { $in: [] } },
+    );
     assertEquals(budgetLineReadMatch(activeRole, normalUser, null), {
       _id: { $in: [] },
     });
-    assertEquals(goodsReceiptReadMatch(activeRole, normalUser, null), {
-      _id: { $in: [] },
-    });
+    assertEquals(
+      await goodsReceiptReadMatch(activeRole, normalUser, null, matchOptions),
+      { _id: { $in: [] } },
+    );
   }
 });
 
-Deno.test("Invalid finance organization ids fail closed", () => {
+Deno.test("Invalid finance organization ids fail closed", async () => {
   const activeRole = role({
     name: "OrgHead",
     scopeType: "organization",
@@ -238,9 +297,15 @@ Deno.test("Invalid finance organization ids fail closed", () => {
   });
   const normalUser = user();
 
-  assertEquals(paymentOrderReadMatch(activeRole, normalUser, "not-an-id"), {
-    _id: { $in: [] },
-  });
+  assertEquals(
+    await paymentOrderReadMatch(
+      activeRole,
+      normalUser,
+      "not-an-id",
+      matchOptions,
+    ),
+    { _id: { $in: [] } },
+  );
   assertEquals(budgetLineReadMatch(activeRole, normalUser, ""), {
     _id: { $in: [] },
   });
@@ -273,19 +338,19 @@ Deno.test("Assert helpers allow own organization and deny foreign documents", as
     { organization: { _id: ORG_OWN } },
     organizationId,
   );
-  assertCanReadGoodsReceipt(
+  await assertCanReadGoodsReceipt(
     activeRole,
     normalUser,
     { purchasingRequest: { organization: { _id: ORG_OWN } } },
     organizationId,
   );
-  assertCanReadBudgetEncumbrance(
+  await assertCanReadBudgetEncumbrance(
     activeRole,
     normalUser,
     { budgetLine: { organization: { _id: ORG_OWN } } },
     organizationId,
   );
-  assertCanReadBudgetAllocation(
+  await assertCanReadBudgetAllocation(
     activeRole,
     normalUser,
     { budgetLine: { organization: { _id: ORG_OWN } } },
@@ -401,7 +466,7 @@ Deno.test("Payment order asserts scope UnitHeads to finance units in their organ
   );
 });
 
-Deno.test("scoped Ghost roles do not bypass finance read scopes", () => {
+Deno.test("scoped Ghost roles do not bypass finance read scopes", async () => {
   const ghost = user({ isGhost: true });
   const orgHead = role({
     name: "OrgHead",
@@ -409,9 +474,10 @@ Deno.test("scoped Ghost roles do not bypass finance read scopes", () => {
     scopeId: ORG_OWN,
   });
 
-  assertEquals(paymentOrderReadMatch(orgHead, ghost, ORG_OWN), {
-    "purchasingRequest.organization._id": { $in: [new ObjectId(ORG_OWN)] },
-  });
+  assertEquals(
+    await paymentOrderReadMatch(orgHead, ghost, ORG_OWN, matchOptions),
+    { "purchasingRequest._id": { $in: PR_IDS } },
+  );
   assertEquals(
     budgetLineReadMatch(orgHead, ghost, ORG_FOREIGN),
     { "organization._id": { $in: [new ObjectId(ORG_FOREIGN)] } },

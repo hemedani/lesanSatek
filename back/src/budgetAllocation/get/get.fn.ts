@@ -23,7 +23,7 @@ export const getFn: ActFn = async (body) => {
   const allocationId = new ObjectId(_id as string);
   const founded = await budgetAllocation.findOne({
     filters: { _id: allocationId },
-    projection: { budgetLine: { organization: { _id: 1 } } },
+    projection: { budgetLine: { _id: 1, organization: { _id: 1 } } },
   }) as Document | null;
 
   if (!founded) {
@@ -31,7 +31,7 @@ export const getFn: ActFn = async (body) => {
       throwError("You cant do this");
     }
   } else {
-    assertCanReadBudgetAllocation(
+    await assertCanReadBudgetAllocation(
       activeRole,
       user,
       founded,

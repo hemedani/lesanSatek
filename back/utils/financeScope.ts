@@ -15,7 +15,9 @@ export type FinanceScopeOptions = {
 };
 
 export type PaymentOrderReadDoc = {
-  purchasingRequest?: { organization?: { _id?: unknown } | null } | null;
+  purchasingRequest?:
+    | { _id?: unknown; organization?: { _id?: unknown } | null }
+    | null;
   financialUnit?: { _id?: unknown } | null;
 };
 
@@ -29,11 +31,15 @@ export type FiscalYearReadDoc = {
 };
 
 export type GoodsReceiptReadDoc = {
-  purchasingRequest?: { organization?: { _id?: unknown } | null } | null;
+  purchasingRequest?:
+    | { _id?: unknown; organization?: { _id?: unknown } | null }
+    | null;
 };
 
 export type BudgetLineChildReadDoc = {
-  budgetLine?: { organization?: { _id?: unknown } | null } | null;
+  budgetLine?:
+    | { _id?: unknown; organization?: { _id?: unknown } | null }
+    | null;
 };
 
 type CoreAppModule = {
@@ -62,6 +68,89 @@ const toObjectId = (value: unknown): ObjectId | null => {
 };
 
 const emptyMatch = (): Document => ({ _id: { $in: [] } });
+
+/**
+ * A parent-id loader resolves the ids of a model that carries a *direct*
+ * (one-level) `organization` relation, so a child document can be scoped by
+ * `parent._id ∈ ids`. This is required because Lesan embeds a single relation as
+ * `{ pure fields + _id }` only — a nested relation such as
+ * `purchasingRequest.organization._id` is NOT present in the raw document, so an
+ * aggregation `$match` on that two-level path silently returns nothing.
+ */
+export type ParentIdLoader = (organizationId: ObjectId) => Promise<ObjectId[]>;
+
+export type FinanceScopeMatchOptions = {
+  loadPurchasingRequestIds?: ParentIdLoader;
+  loadBudgetLineIds?: ParentIdLoader;
+};
+
+type AggregableModule = {
+  purchasingRequest: {
+    aggregation: (options: {
+      pipeline: Document[];
+    }) => { toArray: () => Promise<{ _id?: unknown }[]> };
+  };
+  budgetLine: {
+    aggregation: (options: {
+      pipeline: Document[];
+    }) => { toArray: () => Promise<{ _id?: unknown }[]> };
+  };
+};
+
+const idsByOrganization = async (
+  model: "purchasingRequest" | "budgetLine",
+  organizationId: ObjectId,
+): Promise<ObjectId[]> => {
+  const mod = await import(CORE_APP_MODULE) as AggregableModule;
+
+  const rows = await mod[model]
+    .aggregation({
+      pipeline: [
+        { $match: { "organization._id": { $in: [organizationId] } } },
+        { $project: { _id: 1 } },
+      ],
+    })
+    .toArray();
+
+  return rows
+    .map((row) => toObjectId(row?._id))
+    .filter((id): id is ObjectId => id !== null);
+};
+
+const loadPurchasingRequestIdsForOrg: ParentIdLoader = (organizationId) =>
+  idsByOrganization("purchasingRequest", organizationId);
+
+const loadBudgetLineIdsForOrg: ParentIdLoader = (organizationId) =>
+  idsByOrganization("budgetLine", organizationId);
+
+/**
+ * Resolve the organisation a finance child document belongs to. Lesan does not
+ * embed a nested relation (`purchasingRequest.organization`,
+ * `budgetLine.organization`) into the raw document, so a single-doc read check
+ * must follow the one-level parent id and read *its* organisation instead.
+ */
+const resolveParentOrganizationId = async (
+  model: "purchasingRequest" | "budgetLine",
+  parentId: unknown,
+): Promise<string | null> => {
+  const objectId = toObjectId(parentId);
+  if (!objectId) return null;
+
+  const mod = await import(CORE_APP_MODULE) as unknown as {
+    [key: string]: {
+      findOne: (options: Record<string, unknown>) => Promise<
+        { organization?: { _id?: unknown } } | null
+      >;
+    };
+  };
+
+  const parent = await mod[model].findOne({
+    filters: { _id: objectId },
+    projection: { organization: { _id: 1 } },
+  });
+
+  return normalizeId(parent?.organization?._id);
+};
 
 const loadUnitFromDb = async (
   unitId: string,
@@ -160,28 +249,31 @@ export const activeFinanceOrganizationId = async (
   return null;
 };
 
-export const paymentOrderReadMatch = (
+export const paymentOrderReadMatch = async (
   activeRole: ActiveRole,
   user: UserWithId | undefined,
   financeOrganizationId: string | null,
-): Document | null => {
+  options: FinanceScopeMatchOptions = {},
+): Promise<Document | null> => {
   if (isBypass(activeRole, user)) return null;
 
   const organizationId = toObjectId(financeOrganizationId);
   if (!organizationId) return emptyMatch();
 
-  const clauses: Document[] = [{
-    "purchasingRequest.organization._id": { $in: [organizationId] },
-  }];
+  const purchasingRequestIds = await (options.loadPurchasingRequestIds ??
+    loadPurchasingRequestIdsForOrg)(organizationId);
+  const orgClause: Document = {
+    "purchasingRequest._id": { $in: purchasingRequestIds },
+  };
 
   if (activeRole.name === "UnitHead") {
     const unitId = toObjectId(activeRole.scopeId);
-    if (!unitId) return emptyMatch();
+    if (!unitId) return orgClause;
 
-    clauses.push({ "financialUnit._id": { $in: [unitId] } });
+    return { $or: [orgClause, { "financialUnit._id": { $in: [unitId] } }] };
   }
 
-  return clauses.length === 1 ? clauses[0] : { $or: clauses };
+  return orgClause;
 };
 
 const organizationReadMatch = (
@@ -222,41 +314,66 @@ export const fiscalYearReadMatch = (
     "organization._id",
   );
 
-export const budgetEncumbranceReadMatch = (
+export const budgetEncumbranceReadMatch = async (
   activeRole: ActiveRole,
   user: UserWithId | undefined,
   financeOrganizationId: string | null,
-): Document | null =>
-  organizationReadMatch(
-    activeRole,
-    user,
-    financeOrganizationId,
-    "budgetLine.organization._id",
-  );
+  options: FinanceScopeMatchOptions = {},
+): Promise<Document | null> => {
+  if (isBypass(activeRole, user)) return null;
 
-export const budgetAllocationReadMatch = (
-  activeRole: ActiveRole,
-  user: UserWithId | undefined,
-  financeOrganizationId: string | null,
-): Document | null =>
-  organizationReadMatch(
-    activeRole,
-    user,
-    financeOrganizationId,
-    "budgetLine.organization._id",
-  );
+  const organizationId = toObjectId(financeOrganizationId);
+  if (!organizationId) return emptyMatch();
 
-export const goodsReceiptReadMatch = (
+  const budgetLineIds = await (options.loadBudgetLineIds ??
+    loadBudgetLineIdsForOrg)(organizationId);
+
+  return { "budgetLine._id": { $in: budgetLineIds } };
+};
+
+export const budgetAllocationReadMatch = async (
   activeRole: ActiveRole,
   user: UserWithId | undefined,
   financeOrganizationId: string | null,
-): Document | null =>
-  organizationReadMatch(
-    activeRole,
-    user,
-    financeOrganizationId,
-    "purchasingRequest.organization._id",
-  );
+  options: FinanceScopeMatchOptions = {},
+): Promise<Document | null> => {
+  if (isBypass(activeRole, user)) return null;
+
+  const organizationId = toObjectId(financeOrganizationId);
+  if (!organizationId) return emptyMatch();
+
+  const budgetLineIds = await (options.loadBudgetLineIds ??
+    loadBudgetLineIdsForOrg)(organizationId);
+
+  return { "budgetLine._id": { $in: budgetLineIds } };
+};
+
+export const goodsReceiptReadMatch = async (
+  activeRole: ActiveRole,
+  user: UserWithId | undefined,
+  financeOrganizationId: string | null,
+  options: FinanceScopeMatchOptions = {},
+): Promise<Document | null> => {
+  if (isBypass(activeRole, user)) return null;
+
+  const organizationId = toObjectId(financeOrganizationId);
+  if (!organizationId) return emptyMatch();
+
+  const purchasingRequestIds = await (options.loadPurchasingRequestIds ??
+    loadPurchasingRequestIdsForOrg)(organizationId);
+  const orgClause: Document = {
+    "purchasingRequest._id": { $in: purchasingRequestIds },
+  };
+
+  if (activeRole.name === "UnitHead") {
+    const unitId = toObjectId(activeRole.scopeId);
+    if (!unitId) return orgClause;
+
+    return { $or: [orgClause, { "receivingUnit._id": { $in: [unitId] } }] };
+  }
+
+  return orgClause;
+};
 
 export const assertCanReadPaymentOrder = async (
   activeRole: ActiveRole,
@@ -269,7 +386,11 @@ export const assertCanReadPaymentOrder = async (
 
   const organizationId = toObjectId(financeOrganizationId);
   const documentOrganizationId = toObjectId(
-    doc?.purchasingRequest?.organization?._id,
+    doc?.purchasingRequest?.organization?._id ??
+      await resolveParentOrganizationId(
+        "purchasingRequest",
+        doc?.purchasingRequest?._id,
+      ),
   );
 
   if (
@@ -345,41 +466,53 @@ export const assertCanReadFiscalYear = (
     financeOrganizationId,
   );
 
-export const assertCanReadGoodsReceipt = (
+export const assertCanReadGoodsReceipt = async (
   activeRole: ActiveRole,
   user: UserWithId | undefined,
   doc: GoodsReceiptReadDoc | null | undefined,
   financeOrganizationId: string | null,
-): void =>
+): Promise<void> => {
+  const documentOrganizationId = doc?.purchasingRequest?.organization?._id ??
+    await resolveParentOrganizationId(
+      "purchasingRequest",
+      doc?.purchasingRequest?._id,
+    );
   assertOrganizationDocument(
     activeRole,
     user,
-    doc?.purchasingRequest?.organization?._id,
+    documentOrganizationId,
     financeOrganizationId,
   );
+};
 
-export const assertCanReadBudgetEncumbrance = (
+export const assertCanReadBudgetEncumbrance = async (
   activeRole: ActiveRole,
   user: UserWithId | undefined,
   doc: BudgetLineChildReadDoc | null | undefined,
   financeOrganizationId: string | null,
-): void =>
+): Promise<void> => {
+  const documentOrganizationId = doc?.budgetLine?.organization?._id ??
+    await resolveParentOrganizationId("budgetLine", doc?.budgetLine?._id);
   assertOrganizationDocument(
     activeRole,
     user,
-    doc?.budgetLine?.organization?._id,
+    documentOrganizationId,
     financeOrganizationId,
   );
+};
 
-export const assertCanReadBudgetAllocation = (
+export const assertCanReadBudgetAllocation = async (
   activeRole: ActiveRole,
   user: UserWithId | undefined,
   doc: BudgetLineChildReadDoc | null | undefined,
   financeOrganizationId: string | null,
-): void =>
+): Promise<void> => {
+  const documentOrganizationId = doc?.budgetLine?.organization?._id ??
+    await resolveParentOrganizationId("budgetLine", doc?.budgetLine?._id);
   assertOrganizationDocument(
     activeRole,
     user,
-    doc?.budgetLine?.organization?._id,
+    documentOrganizationId,
     financeOrganizationId,
   );
+};
