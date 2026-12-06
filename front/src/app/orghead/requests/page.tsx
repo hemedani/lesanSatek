@@ -75,15 +75,19 @@ export default async function OrgHeadRequestsPage({ searchParams }: PageProps) {
   let paymentOrdersByPRId: Record<string, { _id: string; title?: string; amount?: number; status?: string }> = {}
 
   if (tab === "payment") {
+    // "نیازمند پرداخت" = requests that actually carry a draft (unpaid) payment
+    // order. `paymentOrderStatus` is resolved by the backend through a $lookup
+    // on the org-scoped request list, so the KPI count and this list share one
+    // criterion and can never diverge.
     const [prResult, poResult] = await Promise.all([
-      gets({ ...baseFilter, stuffStatus: "received", page, limit }, PROJECTION as any),
+      gets({ ...baseFilter, paymentOrderStatus: "draft" }, PROJECTION as any),
       getPaymentOrders(
-        { activeRoleId: "", page: 1, limit: 200, status: "draft" },
+        { page: 1, limit: 200, status: "draft" },
         { _id: 1, title: 1, amount: 1, status: 1, purchasingRequest: { _id: 1 } },
       ),
     ])
 
-    const allPRs = prResult.success ? prResult.body || [] : []
+    items = prResult.success ? prResult.body || [] : []
     const draftPOs = poResult.success ? poResult.body || [] : []
 
     for (const po of draftPOs) {
@@ -91,8 +95,6 @@ export default async function OrgHeadRequestsPage({ searchParams }: PageProps) {
         paymentOrdersByPRId[po.purchasingRequest._id] = { _id: po._id, title: po.title, amount: po.amount, status: po.status }
       }
     }
-
-    items = allPRs.filter((pr: any) => paymentOrdersByPRId[pr._id])
   } else {
     const statusFilter = status || STATUS_BY_TAB[tab]
     const result = await gets(
@@ -104,7 +106,7 @@ export default async function OrgHeadRequestsPage({ searchParams }: PageProps) {
   }
 
   const filteredTotal = tab === "payment"
-    ? await countPRs({ ...(search ? { search } : {}), ...(processId ? { processId } : {}), stuffStatus: "received" }, { qty: 1 })
+    ? await countPRs({ ...(search ? { search } : {}), ...(processId ? { processId } : {}), paymentOrderStatus: "draft" }, { qty: 1 })
     : await (() => {
         const countStatusFilter: PRStatus | "" = status || STATUS_BY_TAB[tab] || ""
         return countPRs(
@@ -119,7 +121,7 @@ export default async function OrgHeadRequestsPage({ searchParams }: PageProps) {
     getProcesses({ page: 1, limit: 200 }, { _id: 1, name: 1, status: 1 }),
     countPRs({}, { qty: 1 }),
     countPRs({ status: "PendingFinalization" }, { qty: 1 }),
-    countPRs({ stuffStatus: "received" }, { qty: 1 }),
+    countPRs({ paymentOrderStatus: "draft" }, { qty: 1 }),
     countPRs({ status: "Completed" }, { qty: 1 }),
   ])
 
