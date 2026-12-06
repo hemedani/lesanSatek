@@ -190,7 +190,7 @@ function RoleSelector() {
                     className="group/role gap-3 rounded-lg px-2 py-2 focus:bg-white/[0.04] focus:text-moonlight"
                   >
                     <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] ring-1 ring-inset ring-steel-border/15 transition-colors duration-150 group-hover/role:bg-electric-iris/10 group-hover/role:ring-electric-iris/25">
-                      <RoleIcon className="size-[18px] text-fog transition-colors duration-150 group-hover/role:text-electric-iris" />
+                      <RoleIcon className="size-5 text-fog transition-colors duration-150 group-hover/role:text-electric-iris" />
                     </span>
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="truncate text-sm font-medium leading-normal text-moonlight transition-colors duration-150 group-hover/role:text-glacier">

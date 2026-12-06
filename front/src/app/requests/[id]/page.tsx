@@ -189,7 +189,7 @@ function MetaItem({
   return (
     <div className="flex items-center gap-3">
       <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.03] ring-1 ring-inset ring-steel-border/20">
-        <Icon className="size-[18px] text-frost-link/80" />
+        <Icon className="size-5 text-frost-link/80" />
       </div>
       <div className="min-w-0">
         <p className="text-caption text-fog">{label}</p>
