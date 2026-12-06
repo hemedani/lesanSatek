@@ -322,7 +322,14 @@ const assertHeadAvailable = async (
   actor: ActiveRole,
   isGhost: boolean,
 ) => {
-  if (isGhost || isManagerLike(actor)) return;
+  // An organisation head has full authority over head assignments inside their
+  // own organisation. `canAssignRole` and `assertScopeResourceExists` already
+  // guarantee the target scope belongs to the caller (an OrgHead can never
+  // point at a foreign org or unit), and the `roles[]` array — not the single
+  // `head` relation — is the source of access truth, so re-pointing the head is
+  // a legitimate org action, not a theft. Only a *foreign* actor could steal a
+  // head, and that is impossible for a scoped OrgHead, so the guard is lifted.
+  if (isGhost || isManagerLike(actor) || actor.name === "OrgHead") return;
   if (role.name !== "OrgHead" && role.name !== "UnitHead") return;
 
   const targetModel = role.name === "OrgHead" ? organization : unit;

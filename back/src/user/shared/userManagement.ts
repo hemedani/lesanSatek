@@ -14,15 +14,6 @@ export type UserManagementDeps = {
   loadTargetRoles?: (userId: string) => Promise<string[]>;
 };
 
-const ORGHEAD_FORBIDDEN_UPDATE_FIELDS = [
-  "password",
-  "features",
-  "allowWareTypeIds",
-  "allowWareClassIds",
-  "allowWareGroupIds",
-  "allowWareModelIds",
-] as const;
-
 const PRIVILEGED_ROLES = new Set(["Manager", "Admin"]);
 
 const targetObjectId = (userId: unknown): ObjectId => {
@@ -108,23 +99,19 @@ export const assertCanUpdateUser = async (
   activeRole: ActiveRole,
   actorUser: ActorUser,
   targetUserId: unknown,
-  set: Record<string, unknown> | undefined,
+  _set: Record<string, unknown> | undefined,
   deps: UserManagementDeps = {},
 ): Promise<void> => {
+  // The tenant wall and the Manager/Admin protection live in
+  // `assertOrgHeadCanManageTarget`. Beyond that, an OrgHead has full authority
+  // over their own organisation's members — including `password`, `features`
+  // and the ware allow-lists — so no field-level restriction is imposed here.
   await assertOrgHeadCanManageTarget(
     activeRole,
     actorUser,
     targetUserId,
     deps,
   );
-
-  if (isScopeBypass(activeRole, actorUser)) return;
-
-  for (const field of ORGHEAD_FORBIDDEN_UPDATE_FIELDS) {
-    if (set?.[field] !== undefined) {
-      throwError("You cant do this");
-    }
-  }
 };
 
 export const assertCanRemoveUser = async (

@@ -140,8 +140,10 @@ Deno.test("OrgHead cannot remove a user from another organization", async () => 
   );
 });
 
-Deno.test("OrgHead cannot update password, features, or ware allow-lists", async () => {
-  const forbiddenFields = [
+Deno.test("OrgHead can update password, features, and ware allow-lists in their own organisation", async () => {
+  // An OrgHead has full authority over their own organisation's members, so
+  // every previously-forbidden field is now writable within scope.
+  const writableFields = [
     "password",
     "features",
     "allowWareTypeIds",
@@ -150,15 +152,13 @@ Deno.test("OrgHead cannot update password, features, or ware allow-lists", async
     "allowWareModelIds",
   ];
 
-  for (const field of forbiddenFields) {
-    await expectRejectsWith(
-      assertCanUpdateUser(
-        orgHead,
-        { isGhost: false },
-        TARGET_ID,
-        { [field]: [] },
-        deps(),
-      ),
+  for (const field of writableFields) {
+    await assertCanUpdateUser(
+      orgHead,
+      { isGhost: false },
+      TARGET_ID,
+      { [field]: [] },
+      deps(),
     );
   }
 });
@@ -190,14 +190,14 @@ Deno.test("ghost OrgHead is scoped like a non-ghost OrgHead", async () => {
       deps(context(), ["Admin"]),
     ),
   );
-  await expectRejectsWith(
-    assertCanUpdateUser(
-      orgHead,
-      ghost,
-      TARGET_ID,
-      { password: "new-password" },
-      deps(),
-    ),
+  // A ghost OrgHead is scoped like a non-ghost one: full authority over their
+  // own organisation's members, including password writes.
+  await assertCanUpdateUser(
+    orgHead,
+    ghost,
+    TARGET_ID,
+    { password: "new-password" },
+    deps(),
   );
 });
 
