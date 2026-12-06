@@ -87,6 +87,33 @@ test.describe("Correspondence center — OrgHead", () => {
     health.stop()
   })
 
+  test("rich text editor toolbar icons render at their theme size", async ({ page }) => {
+    const health = watchPageHealth(page)
+    await page.goto("/orghead/correspondence/new")
+    await waitForMainText(page)
+
+    const buttons = page.getByRole("toolbar").first().getByRole("button")
+    expect(await buttons.count(), "editor toolbar buttons").toBeGreaterThan(10)
+
+    for (const button of await buttons.all()) {
+      const label = (await button.getAttribute("aria-label")) ?? "toolbar icon"
+      const iconBox = await button.locator("svg").boundingBox()
+
+      expect(iconBox, `${label}: icon has no rendered box`).toBeTruthy()
+      expect(
+        iconBox!.width,
+        `${label}: size-4 must render 16px, not the broken 4px scale`,
+      ).toBeGreaterThanOrEqual(15)
+      expect(
+        iconBox!.height,
+        `${label}: size-4 must render 16px, not the broken 4px scale`,
+      ).toBeGreaterThanOrEqual(15)
+    }
+
+    await expectHealthyPage(page, health, "/orghead/correspondence/new")
+    health.stop()
+  })
+
   test("inbox tabs show API totals and navigate to the matching filter", async ({ page }) => {
     const health = watchPageHealth(page)
     await page.goto("/orghead/correspondence")
