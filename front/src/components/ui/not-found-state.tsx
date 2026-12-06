@@ -1,7 +1,8 @@
 import Link from "next/link"
 import { ArrowRight, FileQuestion } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
+import { buttonVariants } from "@/components/ui/button"
+import { cn } from "@/lib/utils"
 
 interface NotFoundStateProps {
   /** Heading shown to the user. Always Persian. */
@@ -34,14 +35,13 @@ export function NotFoundState({
       </div>
       <h1 className="text-lg font-semibold text-moonlight">{title}</h1>
       <p className="mt-2 max-w-sm text-sm text-fog">{message}</p>
-      <Button
-        render={<Link href={backHref} />}
-        variant="outline"
-        className="mt-6 gap-2"
+      <Link
+        href={backHref}
+        className={cn(buttonVariants({ variant: "outline" }), "mt-6 gap-2")}
       >
         <ArrowRight className="size-4" />
         {backLabel}
-      </Button>
+      </Link>
     </div>
   )
 }
