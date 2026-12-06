@@ -86,7 +86,7 @@ Every page MUST follow `.agents/THEME/DESIGN.md`. Non-negotiable rules:
 - Canvas: **Midnight Ink** `#05060f`
 - Card surfaces: **Graphite Plate** `#2f343e`
 - **Electric Iris** `#663af3` — exactly **one** primary CTA per viewport
-- Icons ≥ 20–24 px
+- Icons: `size-4` (16 px) inline in controls, `size-5`/`size-6` (20–24 px) standalone; never below 16 px or off-scale pixel literals
 - Persian (fa) only, RTL only
 - No templated SaaS defaults; no generic gradients/shadows outside the blueprint
 - Dark/light via Tailwind v4 `@custom-variant dark` + next-themes (no FOUC)

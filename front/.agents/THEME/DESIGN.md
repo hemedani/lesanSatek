@@ -67,7 +67,15 @@ Letter-spacing for UI text: `-0.01em`.
 **Density:** comfortable
 
 ### Spacing Scale
-4, 8, 12, 16, 20, 24, 32, 36, 40, 48, 56, 100, 120, 200 px
+Rendered sizes: 4, 8, 12, 16, 20, 24, 32, 36, 40, 48, 56, 100, 120, 200 px.
+
+These are the **output** values of the Tailwind v4 scale, where step `N` resolves to
+`N × 0.25rem` (`--spacing-4: 1rem` → `size-4`/`p-4` = 16 px, `--spacing-8: 2rem` → 32 px,
+`--spacing-12: 3rem` → 48 px, `--spacing-16: 4rem` → 64 px, etc.). Never declare a theme
+token as bare pixels equal to its index (`--spacing-4: 4px`): that silently makes every
+`size-4` icon 4 px and every `size-8` button 8 px across the whole app. If a one-off
+pixel value is genuinely needed, use an arbitrary utility on that element instead of
+changing a theme token.
 
 ### Border Radius
 | Element   | Value   |
@@ -95,11 +103,16 @@ Letter-spacing for UI text: `-0.01em`.
 ## 4. Core UI Rules (learned from production redesign)
 
 ### 4.1 Icons
-- Minimum visible size: **20–24 px** effective.
+- Inline icons inside 32 px+ controls (buttons, toolbars, menus): `size-4` = **16 px**.
+- Standalone icons and icon containers: **20–24 px** (`size-5` / `size-6`).
+- Never use 12–14 px icons (`size-3` / `size-3.5`) that disappear on dark backgrounds.
+- Never hardcode an off-scale icon size (`size-[18px]`); use the theme tokens so icon
+  sizing stays consistent across the app.
 - Stroke weight consistent across the page.
-- Never use 12–14 px icons that disappear on dark backgrounds.
 - Icon color: Moonlight by default; Electric Iris for active/current state.
 - Leading page-header icons must match the same scale as all other icons on the page.
+- The rich-text editor toolbar uses `size-8` (32 px) buttons with `size-4` (16 px) icons;
+  both must come from the theme scale, not pixel literals.
 
 ### 4.2 Cards
 - Background: Graphite Plate
@@ -208,7 +221,7 @@ New or extended patterns that must be reused:
 
 ## 7. Quick Checklist for Any New Page
 
-- [ ] All icons ≥ 20 px and consistent
+- [ ] Inline icons ≥ 16 px (`size-4`), standalone icons ≥ 20 px (`size-5`), and consistent
 - [ ] Cards preferred over tables where mobile matters
 - [ ] Process / status progress is the most prominent element (if applicable)
 - [ ] History / activity resolves IDs to human names
