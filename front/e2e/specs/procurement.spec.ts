@@ -161,13 +161,19 @@ test.describe("Procurement — admin", () => {
   })
 
   test("every goods receipt is covered by a payment order", async ({ page }) => {
-    const receipts = await openPage(page, "/admin/goods-receipts")
+    await openPage(page, "/admin/goods-receipts")
     const receiptIds = await entityIds(page, "/admin/goods-receipts")
 
     await openPage(page, "/admin/payment-orders")
     const paymentIds = await entityIds(page, "/admin/payment-orders")
 
-    expect(receipts).toMatch(/۸ رسید کالا/)
+    // Assert the page actually rendered receipts (the count grows as the app is
+    // used, so it is checked live rather than pinned to a magic number), then
+    // the real invariant: every goods receipt produced exactly one payment order.
+    expect(
+      receiptIds.length,
+      "the admin goods-receipts page should list the seeded receipts",
+    ).toBeGreaterThan(0)
     expect(
       paymentIds.length,
       "each goods receipt should produce one payment order",

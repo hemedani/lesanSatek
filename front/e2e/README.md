@@ -188,7 +188,8 @@ e2e/
     ├── orghead-panel.spec.ts            # organisation tree, people, settings, scoping
     ├── unit-head-panel.spec.ts          # unit dashboard, stock, consumption, queues
     ├── storehead-vendor.spec.ts         # the vendor panel, end to end
-    ├── orghead-user-roles.spec.ts       # role + scope editor on the org-head user pages
+    ├── orghead-user-roles.spec.ts       # role editor + org-head role-assignment boundaries
+    ├── unit-head-user-roles.spec.ts     # unit-head role-assignment boundaries
     └── resilience.spec.ts               # unknown / malformed ids, stale sessions
 ```
 
@@ -212,9 +213,10 @@ cannot see:
 | `correspondence-reports` | each stat card equals `correspondence.getStats`; the chart containers render; the automation dialog reports what it did |
 | `correspondence-permissions` | an employee may reply but not edit/delete/refer; a store head is redirected out of `/orghead` and denied correspondence data |
 | `admin-panel` | dashboard KPIs equal the API counts; every management card opens a page with a heading; user/roles/relations forms arrive populated and validate before writing; the procurement chain detail pages agree with their lists |
-| `orghead-panel` | the head sees only their own organisation's units and members (a strict subset of what the admin sees, no foreign org in any row); the org chart draws every unit; the settings form is bound to the head's own org and refuses an empty name |
-| `orghead-user-roles` | the edit-user form offers only a role and the head's own units — no organisation or scope field the backend would overwrite; the add-user form hides the fields the backend fills in |
-| `unit-head-panel` | dashboard counters equal the queues they link to; `مجموع موجودی` equals the sum of the group subtotals and their sizes the item count; `میانگین هر رکورد` equals total ÷ records; inbound + outbound equals the movement count; a finance unit head sees none of the warehouse's stock |
+| `orghead-panel` | the head sees only their own organisation's units and members (a strict subset of what the admin sees, no foreign org in any row); the org chart draws every unit; the settings form is bound to the head's own org and refuses an empty name; the «نیازمند پرداخت» card equals the payment list equals the API `paymentOrderStatus:"draft"` count |
+| `orghead-user-roles` | the edit-user form offers only a role and the head's own units — no organisation or scope field the backend would overwrite; the add-user form hides the fields the backend fills in; **and the authority model is enforced**: an org head has full control over their own organisation — they can create a head for it (API + the add-user form both succeed), add the head role to an existing member, and edit any member field — while the walls that matter still hold: they cannot create a head for *another* org, cannot hand out Manager/Admin, cannot pin a new user to a foreign org, and cannot edit a member outside their own org (each refusal is the backend's `You cant do this`, surfaced in Persian) |
+| `unit-head-user-roles` | the unit head cannot create users at all, cannot grant a head role (OrgHead/UnitHead) even to a member of their own unit, and cannot manage a user outside their unit — the role matrix and tenant walls hold one level down |
+| `unit-head-panel` | dashboard counters equal the queues they link to; `مجموع موجودی` equals the sum of the group subtotals and their sizes the item count; `میانگین هر رکورد` equals total ÷ records; inbound + outbound equals the movement count; a finance unit head sees none of the warehouse's stock; a finance head can open a payment order of their own organisation (not a false not-found) |
 | `storehead-vendor` | dashboard KPIs equal the API; tender KPIs equal `tender.count`; a bid is only offered on an open tender; two stores share no catalogue rows or purchase requests |
 | `resilience` | a deep link to an id that cannot exist renders the Persian not-found state with a way back in every panel — including a malformed, non-ObjectId id; the accounting detail routes are pinned as the exception; a tampered session token lands on a usable login form instead of a blank shell or a redirect loop |
 
@@ -429,5 +431,75 @@ cannot see:
     to `Admin` used to let a store head through the server gate in
     `app/admin/layout.tsx`. The layout now derives the role names from the
     httpOnly session token (`src/lib/token-roles.ts`, payload only — the backend
-    verifies the signature on every data call), and uses the active-role cookie
-    merely to pick which panel to send a denied visitor back to.
+     verifies the signature on every data call), and uses the active-role cookie
+     merely to pick which panel to send a denied visitor back to.
+25. **Fixed — the organisation head now has full authority over its own
+     organisation.** An OrgHead could not create a user carrying the `OrgHead`
+     role for their own organisation (`addUser` died with `You cant do this`),
+     and could not edit a member's `password` / `features` / ware allow-lists.
+     Two backend guards over-reached:
+     - `assertHeadAvailable` (`back/src/user/shared/assignRoles.ts`) treated the
+       org's existing head as a conflict, so the head could never delegate the
+       head role inside their own org. Since `canAssignRole` and
+       `assertScopeResourceExists` already forbid an OrgHead from ever pointing
+       at a foreign org/unit, and `roles[]` (not the single, `replace: true`
+       `head` relation) is the source of access truth, the guard is now lifted
+       for OrgHead actors.
+     - `assertCanUpdateUser` (`back/src/user/shared/userManagement.ts`) blocked
+       a fixed list of member fields for OrgHead; that list was removed.
+
+     The tenant walls are unchanged and still enforced: OrgHead cannot grant
+     Manager/Admin, cannot create a head for another organisation, cannot pin a
+      new user to a foreign org, and cannot manage a member outside their own org.
+      Covered end-to-end by `specs/orghead-user-roles.spec.ts` (the create-head
+      and add-head-to-member cases are write-path and run under
+      `E2E_ALLOW_MUTATIONS=1`).
+26. **Fixed — the org head can read their own finance documents, and the
+     «نیازمند پرداخت» card matches its list.** Two compounding bugs made the
+     payment tab useless:
+     - **Broken finance read scope.** `paymentOrderReadMatch` and
+       `goodsReceiptReadMatch` (and `budgetEncumbrance/AllocationReadMatch`)
+       scoped non-Manager callers by a **two-level** relation path —
+       `purchasingRequest.organization._id` / `budgetLine.organization._id`.
+       Lesan embeds a single relation as `{ pure fields + _id }` only, so that
+       nested path is absent from the raw document and an **aggregation** `$match`
+       (which does not resolve relations) returned **nothing**. An OrgHead saw
+       zero payment orders and zero goods receipts for their own organisation
+       (measured: orghead.b → 0 of 5). The matchers are now async and scope by
+       the organisation's **parent ids** (`purchasingRequest._id` /
+       `budgetLine._id`, resolvable one level deep), so the org head reads their
+       own documents. Verified: orghead.b now reads 5 payment orders (1 draft)
+       and 5 goods receipts; orghead.a reads 4 (all paid).
+     - **Card ≠ list.** The card counted `stuffStatus:"received"` (5 for بتا)
+       while the list intersected it with payment orders the head could not read
+       (0) — so the number never matched the rows. Both the card and the list now
+       key on `purchasingRequest`'s `paymentOrderStatus:"draft"` (a backend
+       `$lookup` over the already org-scoped request list), so they agree by
+       construction. Verified: بتا shows card 1 = one row («هویجوری», 2,650,000
+       ریال with its send-to-finance action); آلفا shows 0 = empty state.
+
+      Guarded by `specs/orghead-panel.spec.ts` ("«نیازمند پرداخت» card matches the
+      list and the API"). `specs/procurement.spec.ts` no longer hard-codes the
+      receipt count (it grew when a real request was added) and asserts the live
+      1:1 receipts↔payment-orders invariant instead.
+27. **Fixed — finance heads can open a payment order / goods receipt detail.**
+     `/unit-head/finance/payment-orders/:id` rendered «صفحه مورد نظر یافت نشد»
+     even for the head's own record. The single-document read check
+     (`assertCanReadPaymentOrder` / `assertCanReadGoodsReceipt` /
+     `assertCanReadBudgetAllocation`) read
+     `doc.purchasingRequest.organization._id` from a `findOne` result — but Lesan
+     embeds a relation as `{ pure fields + _id }` only, so that nested path is
+     absent, the check saw a null organisation, and rejected every scoped caller
+     (OrgHead and finance UnitHead alike). The asserts now resolve the
+     organisation through the request's (or budget line's) one-level relation
+     when the nested path is missing. Verified live: orghead.b reads the «هویجوری»
+     order (as OrgHead and as its finance UnitHead); fin.a reads آلفا's orders
+     (list + single). Guarded by
+     `specs/unit-head-panel.spec.ts` ("a finance head opens a payment order of
+     their own organisation").
+
+     Separately, `NotFoundState`'s back control used `<Button render={<Link>}>`,
+     which Base UI flags with a console error (a component acting as a button
+     rendered as a non-`<button>`). It is now a real `<Link>` styled with
+     `buttonVariants`, so it keeps link semantics (the resilience suite asserts
+     `getByRole("link")`) and no longer logs the warning.

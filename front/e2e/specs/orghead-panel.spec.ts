@@ -539,3 +539,75 @@ test.describe("Org head — settings", () => {
     await expect(page.getByLabel("نام سازمان")).toHaveValue("")
   })
 })
+
+test.describe("Org head — payment tab", () => {
+  test.use({ storageState: storageStateFor("orgHead") })
+
+  /**
+   * Requests in the head's own organisation that carry a draft (unpaid) payment
+   * order — the single source of truth for «نیازمند پرداخت». The card and the
+   * list must both agree with this number.
+   *
+   * Regression guard: the card used to count `stuffStatus:"received"` while the
+   * list intersected it with payment orders the org head could not even read
+   * (a broken finance scope), so the card showed a number whose link led to an
+   * empty list. The fix keys both on `paymentOrderStatus:"draft"`.
+   */
+  async function needsPaymentCount(): Promise<number> {
+    const result = await callAs<{ qty?: number }>("orgHead", {
+      service: "main",
+      model: "purchasingRequest",
+      act: "count",
+      details: {
+        set: {
+          activeRoleId: activeRoleIdFor("orgHead"),
+          paymentOrderStatus: "draft",
+        },
+        get: { qty: 1 },
+      },
+    })
+
+    if (!result.success) {
+      throw new Error(
+        `purchasingRequest.count(paymentOrderStatus=draft) failed: ${
+          (result.body as { message?: string })?.message ?? "unknown"
+        }`,
+      )
+    }
+    return Number((result.body as { qty?: number }).qty ?? 0)
+  }
+
+  test("the «نیازمند پرداخت» card matches the list and the API", async ({
+    page,
+  }) => {
+    const health = watchPageHealth(page)
+    const apiCount = await needsPaymentCount()
+
+    const text = await openPage(page, "/orghead/requests?tab=payment")
+
+    await expect(
+      page.getByRole("heading", { level: 1, name: /درخواست/ }),
+    ).toBeVisible()
+
+    const cardNumber = metricValue(text, "نیازمند پرداخت")
+    expect(
+      cardNumber,
+      "the «نیازمند پرداخت» card must equal the API draft-payment-order count",
+    ).toBe(apiCount)
+
+    const rows = await entityIds(page, "/orghead/requests")
+    expect(
+      rows.length,
+      `the payment list must show ${apiCount} row(s), matching the card`,
+    ).toBe(apiCount)
+
+    // When there is nothing to pay, the page must say so instead of a blank
+    // shell — and that empty state has to agree with the (zero) card.
+    if (apiCount === 0) {
+      expect(text).toContain("درخواستی یافت نشد")
+    }
+
+    await expectHealthyPage(page, health, "orghead payment tab")
+    health.stop()
+  })
+})

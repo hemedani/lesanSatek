@@ -389,3 +389,61 @@ test.describe("Unit head — request queues", () => {
     await expect(page.getByPlaceholder("جستجو در درخواست‌ها…")).toBeVisible()
   })
 })
+
+test.describe("Unit head — finance payment orders", () => {
+  test.use({ storageState: storageStateFor("unitHeadFinance") })
+
+  /**
+   * A finance unit head must be able to open a payment order that belongs to
+   * their own organisation.
+   *
+   * Regression guard: `paymentOrder.get` scoped its single-document check by the
+   * two-level `purchasingRequest.organization._id` path. Lesan embeds a single
+   * relation as `{ pure fields + _id }` only, so that nested path is absent from
+   * the raw document — `assertCanReadPaymentOrder` read a null organisation and
+   * rejected EVERY scoped caller. The detail page fell through to
+   * «صفحه مورد نظر یافت نشد» even for the head's own record. The assert now
+   * resolves the organisation through the request's one-level relation.
+   */
+  test("a finance head opens a payment order of their own organisation", async ({
+    page,
+  }) => {
+    const result = await callAs<{ _id: string }[]>("unitHeadFinance", {
+      service: "main",
+      model: "paymentOrder",
+      act: "gets",
+      details: {
+        set: {
+          activeRoleId: activeRoleIdFor("unitHeadFinance"),
+          page: 1,
+          limit: 10,
+        },
+        get: { _id: 1 },
+      },
+    })
+    const orders = (result.body as { _id: string }[]) ?? []
+
+    expect(
+      result.success,
+      "the finance head must be able to read their own payment orders",
+    ).toBe(true)
+    expect(
+      orders.length,
+      "the fixture must seed a payment order for the finance unit",
+    ).toBeGreaterThan(0)
+
+    const health = watchPageHealth(page)
+    await openPage(page, `/unit-head/finance/payment-orders/${orders[0]._id}`)
+
+    const text = await waitForStableMain(page)
+    expect(
+      text,
+      "the payment order detail must not fall through to the not-found page",
+    ).not.toContain("صفحه مورد نظر یافت نشد")
+    await expect(page.getByText("بازگشت به دستورات پرداخت")).toBeVisible()
+    await expect(page.getByText("مبلغ", { exact: true }).first()).toBeVisible()
+
+    await expectHealthyPage(page, health, "unit-head finance payment order detail")
+    health.stop()
+  })
+})
