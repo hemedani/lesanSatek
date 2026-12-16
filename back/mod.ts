@@ -19,6 +19,7 @@ import {
   costCenters,
   createCorrespondenceIndexes,
   createInventoryIndex,
+  createStuffTextIndex,
   createUserTextIndex,
   files,
   fiscalYears,
@@ -169,6 +170,7 @@ functionsSetup();
 
 createInventoryIndex();
 createUserTextIndex();
+createStuffTextIndex();
 createCorrespondenceIndexes();
 
 const startCorrespondenceScheduler = (): void => {

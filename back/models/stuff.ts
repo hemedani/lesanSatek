@@ -183,13 +183,32 @@ export const stuff_relations = {
 };
 
 export const stuffs = () =>
-  coreApp.odm.newModel("stuff", stuff_pure, stuff_relations, {
-    createIndex: {
-      // `stuff` has no `name` field of its own — a Stuff is identified by the
-      // `ware` it embeds — so the old `{ name: "text" }` index covered nothing
-      // and every `$text` search in `stuff.gets` came back empty. Index the
-      // denormalised ware fields plus the two scannable codes.
-      indexSpec: {
+  coreApp.odm.newModel("stuff", stuff_pure, stuff_relations);
+
+// `stuff` has no `name` field of its own — a Stuff is identified by the `ware`
+// it embeds — so the old `{ name: "text" }` index covered nothing and every
+// `$text` search in `stuff.gets` came back empty. The useful index spans the
+// denormalised ware fields plus the two scannable codes. MongoDB allows only
+// one text index per collection, so an existing `name_text` index must be
+// dropped first or every boot fails with "An equivalent index already exists
+// with a different name".
+export const createStuffTextIndex = async () => {
+  const collection = coreApp.odm.getCollection("stuff");
+  try {
+    const indexes = await collection.listIndexes().toArray();
+    for (const index of indexes) {
+      const weights = index.weights as Record<string, unknown> | undefined;
+      if (
+        index.name === "name_text" &&
+        weights &&
+        Object.keys(weights).length === 1 &&
+        Object.keys(weights)[0] === "name"
+      ) {
+        await collection.dropIndex(index.name as string);
+      }
+    }
+    await collection.createIndex(
+      {
         "ware.name": "text",
         "ware.enName": "text",
         "ware.brand": "text",
@@ -197,5 +216,12 @@ export const stuffs = () =>
         barcode: "text",
         qrc: "text",
       },
-    },
-  });
+      { name: "stuff_text" },
+    );
+  } catch (error) {
+    console.error(
+      "Stuff text index migration/creation failed:",
+      (error as Error).message,
+    );
+  }
+};
